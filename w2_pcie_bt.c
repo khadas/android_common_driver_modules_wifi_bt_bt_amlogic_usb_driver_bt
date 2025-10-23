@@ -49,9 +49,12 @@
 #include "w2_pcie_bt.h"
 #include "rc_list.h"
 
-#define AML_BT_NOTE "stpbt"
-#define AML_BT_FIRMWARE_NAME "w2_bt_fw_uart.bin"
-#define AML_BT_CONFIG_NAME   "aml_bt.conf"
+#define AML_BT_NOTE                     "stpbt"
+#define AML_BT_CONFIG_NAME              "aml_bt.conf"
+#define AML_BT_FIRMWARE_NAME            "w2_bt_fw_uart.bin"
+#define AML_BT_REVC_FIRMWARE_NAME       "w2_bt_revC_fw_uart.bin"
+#define AML_BT_FIRMWARE_TXT_NAME        "w2_bt_fw_uart.txt"
+#define AML_BT_REVC_FIRMWARE_TXT_NAME   "w2_bt_revC_fw_uart.txt"
 
 #define ICCM_SIZE   0x40000
 #define DCCM_SIZE   0x20000
@@ -159,6 +162,7 @@ extern unsigned char g_pci_driver_insmoded;
 #ifdef CONFIG_AMLOGIC_GX_SUSPEND
 extern unsigned int get_resume_method(void);
 #endif
+extern unsigned int g_aml_device_id;
 
 //extern unsigned char aml_wifi_detect_bt_status __attribute__((weak));
 
@@ -183,42 +187,69 @@ static long amlbt_compat_ioctl(struct file* filp, unsigned int cmd, unsigned lon
 #endif
 static void amlbt_w2p_resume_work(struct work_struct *work);
 
+static uint32_t aml_pci_read_for_bt_safe(int base, u32 offset);
+static void aml_pci_write_for_bt_safe(u32 val, int base, u32 offset);
+
+
+static uint32_t aml_pci_read_for_bt_safe(int base, u32 offset)
+{
+   if (!g_aml_plat_pci)
+   {
+        BTE("g_aml_plat_pci is NULL, read aborted\n");
+        return 0xdead;
+    }
+
+    return aml_pci_read_for_bt(base, offset);
+}
+
+static void aml_pci_write_for_bt_safe(u32 val, int base, u32 offset)
+{
+   if (!g_aml_plat_pci)
+   {
+        BTE("g_aml_plat_pci is NULL, write aborted\n");
+        return;
+    }
+
+    aml_pci_write_for_bt(val, base, offset);
+}
+
 static void amlbt_wake_func(struct work_struct *work)
 {
     w2_pcie_bt_t *p_pcie = &pcie_bt;
-    unsigned int key = aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A17);
+    unsigned int key = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A17);
 
     BTI("key %#x\n", key);
     if (key & BIT(5))   //bit 5 power key, bit 6 netfix
     {
         key &= ~BIT(5);
-        aml_pci_write_for_bt(key, AML_ADDR_AON, RG_AON_A17);
+        aml_pci_write_for_bt_safe(key, AML_ADDR_AON, RG_AON_A17);
         input_event(p_pcie->input_dev, EV_KEY, KEY_POWER, 1);
         input_sync(p_pcie->input_dev);
         input_event(p_pcie->input_dev, EV_KEY, KEY_POWER, 0);
         input_sync(p_pcie->input_dev);
         p_pcie->irq_handle = 0;
-        BTI("%s input power key %#x\n", __func__, aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A17));
+        BTI("%s input power key %#x\n", __func__, aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A17));
     }
     else if (key & BIT(6))
     {
         key &= ~BIT(6);
-        aml_pci_write_for_bt(key, AML_ADDR_AON, RG_AON_A17);
+        aml_pci_write_for_bt_safe(key, AML_ADDR_AON, RG_AON_A17);
         input_event(p_pcie->input_dev, EV_KEY, KEY_NETFLIX, 1);
         input_sync(p_pcie->input_dev);
         input_event(p_pcie->input_dev, EV_KEY, KEY_NETFLIX, 0);
         input_sync(p_pcie->input_dev);
         p_pcie->irq_handle = 0;
-        BTI("%s input Netflix key %#x \n", __func__, aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A17));
+        BTI("%s input Netflix key %#x \n", __func__, aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A17));
     }
 }
 
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
-    if (pcie_bt.irq_handle)
+    w2_pcie_bt_t *p_pcie = &pcie_bt;
+    if (p_pcie->irq_handle)
     {
         BTI("irq\n");
-        schedule_work(&pcie_bt.wake_work);
+        queue_work(p_pcie->wake_work_wq, &p_pcie->wake_work);
     }
     return IRQ_HANDLED;
 }
@@ -264,7 +295,6 @@ static int amlbt_register_interrupt_gpio(w2_pcie_bt_t *p_bt)
     }
     BTI("%s request irq %d success!\n", __func__, irq);
     p_bt->irq = irq;
-    INIT_WORK(&pcie_bt.wake_work, amlbt_wake_func);
 
     return 0;
 }
@@ -275,7 +305,6 @@ static void amlbt_unregister_interrupt_gpio(w2_pcie_bt_t *p_bt)
 
     if (p_bt->irq > 0)
     {
-        cancel_work_sync(&pcie_bt.wake_work);
         free_irq(p_bt->irq, p_bt->dev_device);
         p_bt->irq = -1;
     }
@@ -372,22 +401,22 @@ static void amlbt_aon_addr_bit_set(unsigned int addr, unsigned int bit)
 {
     unsigned int reg_value = 0;
 
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, addr);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, addr);
     BTI("%#x: %#x\n", addr, reg_value);
     reg_value |= BIT(bit);
-    aml_pci_write_for_bt(reg_value, AML_ADDR_AON, addr);
-    BTI("%#x: %#x", addr, aml_pci_read_for_bt(AML_ADDR_AON, addr));
+    aml_pci_write_for_bt_safe(reg_value, AML_ADDR_AON, addr);
+    BTI("%#x: %#x", addr, aml_pci_read_for_bt_safe(AML_ADDR_AON, addr));
 }
 
 static void amlbt_aon_addr_bit_clr(unsigned int addr, unsigned int bit)
 {
     unsigned int reg_value = 0;
 
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, addr);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, addr);
     BTI("%#x: %#x\n", addr, reg_value);
     reg_value &= ~BIT(bit);
-    aml_pci_write_for_bt(reg_value, AML_ADDR_AON, addr);
-    BTI("%#x: %#x", addr, aml_pci_read_for_bt(AML_ADDR_AON, addr));
+    aml_pci_write_for_bt_safe(reg_value, AML_ADDR_AON, addr);
+    BTI("%#x: %#x", addr, aml_pci_read_for_bt_safe(AML_ADDR_AON, addr));
 }
 
 static unsigned int amlbt_aon_addr_bit_get(unsigned int addr, unsigned int bit)
@@ -395,7 +424,7 @@ static unsigned int amlbt_aon_addr_bit_get(unsigned int addr, unsigned int bit)
     unsigned int reg_value = 0;
     unsigned int bit_value = 0;
 
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, addr);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, addr);
 
     bit_value = (reg_value >> bit) & 0x1;
     BTI("get %#x bit%#d: %#x\n", addr, bit, bit_value);
@@ -407,7 +436,7 @@ static unsigned int amlbt_fw_pmu_sleep_get(void)
 {
     unsigned int reg_value = 0;
 
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, RG_BT_PMU_A15);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_BT_PMU_A15);
     BTI("%s PMU FSM %#x\n", __func__, (reg_value & 0xF));
 
     if (((reg_value & 0xF) == PMU_SLEEP_MODE) || ((reg_value & 0xF) == PMU_ACT_SLEEP))
@@ -424,11 +453,11 @@ static int amlbt_wake_fw(void)
 {
     unsigned int reg_value = 0;
 
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, RG_BT_PMU_A16);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_BT_PMU_A16);
     reg_value &= ~BIT(0);
     reg_value |= BIT(1);
-    aml_pci_write_for_bt(reg_value, AML_ADDR_AON, RG_BT_PMU_A16);
-    reg_value = aml_pci_read_for_bt(AML_ADDR_AON, RG_BT_PMU_A16);
+    aml_pci_write_for_bt_safe(reg_value, AML_ADDR_AON, RG_BT_PMU_A16);
+    reg_value = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_BT_PMU_A16);
 
     BTI("%s RG_BT_PMU_A16 %#x\n", __func__, reg_value);
 
@@ -437,9 +466,6 @@ static int amlbt_wake_fw(void)
 
 static int amlbt_powersave_clear(void)
 {
-    // set bt open flag
-    amlbt_aon_addr_bit_set(RG_AON_A24, 24);
-
     // clear shutdown bit
     amlbt_aon_addr_bit_clr(RG_AON_A24, 27);
 
@@ -502,6 +528,8 @@ static int amlbt_load_conf(w2_pcie_bt_t *p_bt)
             BTI("Parsed FirmwareMode: %d\n", p_bt->fw_mode);
         } else if (parse_int_value(line_start, "BtSink", &p_bt->bt_sink)) {
             BTI("Parsed BtSink: %d\n", p_bt->bt_sink);
+        } else if (parse_int_value(line_start, "PtaEnable", &p_bt->pta_enable)) {
+            BTI("Parsed PtaEnable: %d\n", p_bt->pta_enable);
         } else if (parse_int_value(line_start, "ChangePinMux", &p_bt->pin_mux)) {
             BTI("Parsed ChangePinMux: %d\n", p_bt->pin_mux);
         } else if (parse_int_value(line_start, "BrDigitGain", &p_bt->br_digit_gain)) {
@@ -536,30 +564,32 @@ static int amlbt_bind_bus(void)
 {
     w2_pcie_bt_t *p_pcie = &pcie_bt;
 
-    if (g_aml_plat_pci->pci_dev == NULL)
+    if (g_aml_plat_pci == NULL)
     {
         BTE("aml_priv_to_func(7) is NULL");
         return -ENOMEM;
     }
-    else
+    if (g_aml_plat_pci->pci_dev == NULL)
     {
+        BTE("pci_dev is NULL");
+        return -ENOMEM;
+    }
+    if (p_pcie->link == NULL)
+    {
+        p_pcie->link = device_link_add(&amlbt_pcie_device.dev, &g_aml_plat_pci->pci_dev->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
         if (p_pcie->link == NULL)
         {
-            p_pcie->link = device_link_add(&amlbt_pcie_device.dev, &g_aml_plat_pci->pci_dev->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
-            if (p_pcie->link == NULL)
-            {
-                BTE("Failed to create device link");
-                return -ENOMEM;
-            }
-            else
-            {
-                BTI("Success to create device link");
-            }
+            BTE("Failed to create device link");
+            return -ENOMEM;
         }
         else
         {
-            BTI("p_pcie->link is ready %#x \n", p_pcie->link);
+            BTI("Success to create device link");
         }
+    }
+    else
+    {
+        BTI("p_pcie->link is ready %#x \n", p_pcie->link);
     }
     return 0;
 }
@@ -612,6 +642,12 @@ static void amlbt_pcie_res_deinit(w2_pcie_bt_t *p_pcie)
         destroy_workqueue(p_pcie->resume_wq);
         p_pcie->resume_wq = NULL;
     }
+    if (p_pcie->wake_work_wq != NULL)
+    {
+        flush_workqueue(p_pcie->wake_work_wq);
+        destroy_workqueue(p_pcie->wake_work_wq);
+        p_pcie->wake_work_wq = NULL;
+    }
     BTI("%s finished \n", __func__);
 }
 
@@ -623,10 +659,16 @@ static int amlbt_pcie_res_init(w2_pcie_bt_t *p_pcie)
     p_pcie->shutdown_value = 0;
 
     INIT_WORK(&p_pcie->resume_work, amlbt_w2p_resume_work);
+    INIT_WORK(&p_pcie->wake_work, amlbt_wake_func);
     p_pcie->resume_wq = create_singlethread_workqueue("resume_wq");
     if (p_pcie->resume_wq == NULL)
     {
         BTE("%s create_resume_workqueue failed! \n", __func__);
+    }
+    p_pcie->wake_work_wq = create_singlethread_workqueue("wake_work_wq");
+    if (p_pcie->wake_work_wq == NULL)
+    {
+        BTE("%s create wake_work_wq failed! \n", __func__);
     }
     return 0;
 }
@@ -963,17 +1005,17 @@ static void amlbt_pcie_shutdown(struct platform_device *dev)
 static void amlbt_show_fw_debug_info(void)
 {
     unsigned int value = 0;
-    BTI("PMU 0x00f03040:%#x \n", aml_pci_read_for_bt(AML_ADDR_AON, REG_PMU_POWER_CFG));
+    BTI("PMU 0x00f03040:%#x \n", aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_PMU_POWER_CFG));
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC);
+    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
     value = (value >> 6);
     BTI("pc1 0x200034:%#x\n", value);
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC);
+    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
     value = (value >> 6);
     BTI("pc2 0x200034:%#x\n", value);
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC);
+    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
     value = (value >> 6);
     BTI("pc3 0x200034:%#x\n", value);
 }
@@ -1003,8 +1045,8 @@ static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
     while (offset < ICCM_SIZE)
     {
         val = ((p_bt->iccm_buf[offset+3]<<24)|(p_bt->iccm_buf[offset+2]<<16)|(p_bt->iccm_buf[offset+1]<<8)|p_bt->iccm_buf[offset]);
-        aml_pci_write_for_bt(val, AML_ADDR_CPU, iccm_base_addr);
-        check_buf = aml_pci_read_for_bt(AML_ADDR_CPU, iccm_base_addr);
+        aml_pci_write_for_bt_safe(val, AML_ADDR_CPU, iccm_base_addr);
+        check_buf = aml_pci_read_for_bt_safe(AML_ADDR_CPU, iccm_base_addr);
         if (check_buf != val)
         {
             BTE("Firmware iccm check error! val:%#x, check_buf:%#x, offset %#x\n", val, check_buf, offset);
@@ -1024,8 +1066,8 @@ static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
     while (offset < DCCM_SIZE)
     {
         val = ((p_bt->dccm_buf[offset+3]<<24)|(p_bt->dccm_buf[offset+2]<<16)|(p_bt->dccm_buf[offset+1]<<8)|p_bt->dccm_buf[offset]);
-        aml_pci_write_for_bt(val, AML_ADDR_CPU, dccm_base_addr);
-        check_buf = aml_pci_read_for_bt(AML_ADDR_CPU, dccm_base_addr);
+        aml_pci_write_for_bt_safe(val, AML_ADDR_CPU, dccm_base_addr);
+        check_buf = aml_pci_read_for_bt_safe(AML_ADDR_CPU, dccm_base_addr);
         if (check_buf != val)
         {
             BTE("Firmware dccm check error! val:%#x, check_buf:%#x, offset %#x\n", val, check_buf, offset);
@@ -1049,9 +1091,13 @@ static int amlbt_load_firmware(w2_pcie_bt_t *p_bt)
     const struct firmware *fw_entry = NULL;
     unsigned int iccm_size;
     unsigned int dccm_size;
+    const char *fw_name = NULL;
 
-    BTI("Firmware load:%s\n", AML_BT_FIRMWARE_NAME);
-    ret = request_firmware(&fw_entry, AML_BT_FIRMWARE_NAME, p_bt->dev_device);
+    fw_name = ((g_aml_device_id == W2p_C_PRODUCT_AMLOGIC_EFUSE) ? \
+                    AML_BT_REVC_FIRMWARE_NAME : AML_BT_FIRMWARE_NAME);
+
+    BTI("Firmware load:%s g_aml_device_id %#x\n", fw_name, g_aml_device_id);
+    ret = request_firmware(&fw_entry, fw_name, p_bt->dev_device);
     if (ret)
     {
         BTE("%s:%d Failed to load firmware: %d\n", __func__, __LINE__, ret);
@@ -1068,10 +1114,10 @@ static int amlbt_load_firmware(w2_pcie_bt_t *p_bt)
     p_bt->iccm_buf = &fw_entry->data[ICCM_ROM_SIZE + 8];
     p_bt->dccm_buf = &fw_entry->data[iccm_size + 8];
 
-    BTI("pmu %#x\n",aml_pci_read_for_bt(AML_ADDR_AON, 0xf02078));
-    //aml_pci_write_for_bt(((BIT_PHY|BIT_MAC|BIT_CPU)<<16)|(BIT_PHY|BIT_MAC|BIT_CPU), AML_ADDR_AON, REG_DEV_RESET);
+    BTI("pmu %#x\n",aml_pci_read_for_bt_safe(AML_ADDR_AON, 0xf03078));
+    //aml_pci_write_for_bt_safe(((BIT_PHY|BIT_MAC|BIT_CPU)<<16)|(BIT_PHY|BIT_MAC|BIT_CPU), AML_ADDR_AON, REG_DEV_RESET);
     //usleep_range(1000, 1000);
-    //aml_pci_write_for_bt((BIT_CPU<<16)|BIT_CPU, AML_ADDR_AON, REG_DEV_RESET);
+    //aml_pci_write_for_bt_safe((BIT_CPU<<16)|BIT_CPU, AML_ADDR_AON, REG_DEV_RESET);
     //BTI("hold bt cpu\n");
     ret = amlbt_pcie_download_firmware(p_bt);
     release_firmware(fw_entry);
@@ -1080,43 +1126,43 @@ static int amlbt_load_firmware(w2_pcie_bt_t *p_bt)
         BTE("Download firmware failed!!\n");
         return ret;
     }
-    reg = aml_pci_read_for_bt(AML_ADDR_AON, REG_DF_A194);
+    reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_DF_A194);
     BTP("REG_DF_A194 %#x", reg);
     reg &= 0xfffffffc;
     reg |= (p_bt->isolation & 0x3);
-    aml_pci_write_for_bt(reg, AML_ADDR_AON, REG_DF_A194);
-    BTP("REG_DF_A194 %#x", aml_pci_read_for_bt(AML_ADDR_AON, REG_DF_A194));
+    aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, REG_DF_A194);
+    BTP("REG_DF_A194 %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_DF_A194));
 
-    reg = aml_pci_read_for_bt(AML_ADDR_AON, REG_PMU_POWER_CFG);
+    reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_PMU_POWER_CFG);
     BTP("REG_PMU_POWER_CFG %#x", reg);
     reg &= 0xedffffff;
     reg |= ((p_bt->antenna << BIT_RF_NUM)|(p_bt->bt_sink << BT_SINK_MODE));
-    aml_pci_write_for_bt(reg, AML_ADDR_AON, REG_PMU_POWER_CFG);
-    BTP("REG_PMU_POWER_CFG %#x", aml_pci_read_for_bt(AML_ADDR_AON, REG_PMU_POWER_CFG));
+    aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, REG_PMU_POWER_CFG);
+    BTP("REG_PMU_POWER_CFG %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_PMU_POWER_CFG));
 
-    reg = aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A53);
+    reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A53);
     BTP("RG_AON_A53 %#x", reg);
-    reg &= 0xff4f0000;
-    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23));
+    reg &= 0xf74f0000;
+    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23) | (p_bt->pta_enable << 27));
     reg |= (((p_bt->edr_digit_gain & 0xff) << 8) | (p_bt->br_digit_gain & 0xff));
-    aml_pci_write_for_bt(reg, AML_ADDR_AON, RG_AON_A53);
-    BTP("RG_AON_A53 %#x", aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A53));
+    aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, RG_AON_A53);
+    BTP("RG_AON_A53 %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A53));
 
-    reg = aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A59);
+    reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A59);
     BTP("RG_AON_A59 %#x", reg);
     reg &= 0xfffffffc;
     reg |= (p_bt->fw_log & 0x3);
-    aml_pci_write_for_bt(reg, AML_ADDR_AON, RG_AON_A59);
-    BTP("RG_AON_A59 %#x", aml_pci_read_for_bt(AML_ADDR_AON, RG_AON_A59));
+    aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, RG_AON_A59);
+    BTP("RG_AON_A59 %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A59));
 
-    aml_pci_write_for_bt(0, AML_ADDR_AON, REG_DEV_RESET);
+    aml_pci_write_for_bt_safe(0, AML_ADDR_AON, REG_DEV_RESET);
     BTI("start bt cpu ok!\n");
     usleep_range(50000, 50000);
-    BTI("pc1:%#x\n", aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC));
+    BTI("pc1:%#x\n", aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC));
     usleep_range(10000, 10000);
-    BTI("pc2:%#x\n", aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC));
+    BTI("pc2:%#x\n", aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC));
     usleep_range(10000, 10000);
-    BTI("pc3:%#x\n", aml_pci_read_for_bt(AML_ADDR_CPU, REG_FW_PC));
+    BTI("pc3:%#x\n", aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC));
     p_bt->iccm_buf = NULL;
     p_bt->dccm_buf = NULL;
     return 0;
@@ -1158,10 +1204,8 @@ static int amlbt_pcie_fops_close(struct inode *inode, struct file *file)
     BTI("%s, version:%s \n", __func__, AML_W2P_VERSION);
 
     amlbt_show_fw_debug_info();
-    amlbt_aon_addr_bit_clr(RG_AON_A24, 24); //firmware currently not used
 
     amlbt_pcie_res_deinit(p_pcie);
-    aml_pci_write_for_bt(0, AML_ADDR_AON, RG_AON_A15);
     amlbt_unregister_interrupt_gpio(&pcie_bt);
     if (!p_pcie->shutdown_value)
     {

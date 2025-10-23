@@ -49,10 +49,13 @@
 #include "w2_sdio_bt.h"
 #include "rc_list.h"
 
-#define AML_BT_NOTE "stpbt"
-#define AML_BT_FIRMWARE_NAME "w2_bt_fw_uart.bin"
-#define AML_BT_FIRMWARE_TXT_NAME "w2_bt_fw_uart.txt"
-#define AML_BT_CONFIG_NAME   "aml_bt.conf"
+#define AML_BT_NOTE                     "stpbt"
+#define AML_BT_CONFIG_NAME              "aml_bt.conf"
+#define AML_BT_FIRMWARE_NAME            "w2_bt_fw_uart.bin"
+#define AML_BT_REVC_FIRMWARE_NAME       "w2_bt_revC_fw_uart.bin"
+#define AML_BT_FIRMWARE_TXT_NAME        "w2_bt_fw_uart.txt"
+#define AML_BT_REVC_FIRMWARE_TXT_NAME   "w2_bt_revC_fw_uart.txt"
+
 #define ICCM_SIZE   0x40000
 #define DCCM_SIZE   0x20000
 #define ICCM_ROM_SIZE 256*1024
@@ -137,6 +140,8 @@ extern struct sdio_func *aml_priv_to_func(int func_n);
 #ifdef CONFIG_AMLOGIC_GX_SUSPEND
 extern unsigned int get_resume_method(void);
 #endif
+extern unsigned int g_aml_device_id;
+
 //extern unsigned char aml_wifi_detect_bt_status __attribute__((weak));
 
 static w2_sdio_bt_t sdio_bt = {0};
@@ -284,6 +289,12 @@ static void amlbt_sdio_res_deinit(w2_sdio_bt_t *p_sdio)
         destroy_workqueue(p_sdio->resume_wq);
         p_sdio->resume_wq = NULL;
     }
+    if (p_sdio->wake_work_wq != NULL)
+    {
+        flush_workqueue(p_sdio->wake_work_wq);
+        destroy_workqueue(p_sdio->wake_work_wq);
+        p_sdio->wake_work_wq = NULL;
+    }
     BTI("%s finished \n", __func__);
 }
 
@@ -305,20 +316,27 @@ static int amlbt_sdio_res_init(w2_sdio_bt_t *p_sdio)
     p_sdio->shutdown_value = 0;
 
     INIT_WORK(&p_sdio->resume_work, amlbt_w2s_resume_work);
+    INIT_WORK(&p_sdio->wake_work, amlbt_wake_func);
     p_sdio->resume_wq = create_singlethread_workqueue("resume_wq");
     if (p_sdio->resume_wq == NULL)
     {
         BTE("%s create_resume_workqueue failed! \n", __func__);
+    }
+    p_sdio->wake_work_wq = create_singlethread_workqueue("wake_work_wq");
+    if (p_sdio->wake_work_wq == NULL)
+    {
+        BTE("%s create wake_work_wq failed! \n", __func__);
     }
     return 0;
 }
 
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
-    if (sdio_bt.irq_handle)
+    w2_sdio_bt_t *p_sdio = &sdio_bt;
+    if (p_sdio->irq_handle)
     {
         BTI("irq\n");
-        schedule_work(&sdio_bt.wake_work);
+        queue_work(p_sdio->wake_work_wq, &p_sdio->wake_work);
     }
     return IRQ_HANDLED;
 }
@@ -364,7 +382,7 @@ static int amlbt_register_interrupt_gpio(w2_sdio_bt_t *p_bt)
     }
     BTI("%s request irq %d success!\n", __func__, irq);
     p_bt->irq = irq;
-    INIT_WORK(&sdio_bt.wake_work, amlbt_wake_func);
+
     return 0;
 }
 
@@ -374,7 +392,6 @@ static void amlbt_unregister_interrupt_gpio(w2_sdio_bt_t *p_bt)
 
     if (p_bt->irq > 0)
     {
-        cancel_work_sync(&sdio_bt.wake_work);
         free_irq(p_bt->irq, p_bt->dev_device);
         p_bt->irq = -1;
     }
@@ -565,9 +582,6 @@ static int amlbt_wake_fw(void)
 
 static int amlbt_powersave_clear(void)
 {
-    // set bt open flag
-    amlbt_aon_addr_bit_set(RG_AON_A24, 24);
-
     // clear shutdown bit
     amlbt_aon_addr_bit_clr(RG_AON_A24, 27);
 
@@ -967,6 +981,8 @@ static int amlbt_load_conf(w2_sdio_bt_t *p_bt)
             BTI("Parsed FirmwareMode: %d\n", p_bt->fw_mode);
         } else if (parse_int_value(line_start, "BtSink", &p_bt->bt_sink)) {
             BTI("Parsed BtSink: %d\n", p_bt->bt_sink);
+        } else if (parse_int_value(line_start, "PtaEnable", &p_bt->pta_enable)) {
+            BTI("Parsed PtaEnable: %d\n", p_bt->pta_enable);
         } else if (parse_int_value(line_start, "ChangePinMux", &p_bt->pin_mux)) {
             BTI("Parsed ChangePinMux: %d\n", p_bt->pin_mux);
         } else if (parse_int_value(line_start, "BrDigitGain", &p_bt->br_digit_gain)) {
@@ -1188,9 +1204,14 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
     const struct firmware *fw_entry = NULL;
     unsigned int iccm_size;
     unsigned int dccm_size;
+    const char *fw_name = NULL;
 
-    BTI("Firmware load:%s\n", AML_BT_FIRMWARE_NAME);
-    ret = request_firmware(&fw_entry, AML_BT_FIRMWARE_NAME, p_bt->dev_device);
+    fw_name = (((g_aml_device_id == W2s_C_PRODUCT_AMLOGIC_EFUSE) ||
+                        (g_aml_device_id == W2s_C_PRODUCT_AMLOGIC)) ? \
+                            AML_BT_REVC_FIRMWARE_NAME : AML_BT_FIRMWARE_NAME);
+
+    BTI("Firmware load:%s g_aml_device_id %#x\n", fw_name, g_aml_device_id);
+    ret = request_firmware(&fw_entry, fw_name, p_bt->dev_device);
     if (ret)
     {
         BTE("%s:%d Failed to load firmware: %d\n", __func__, __LINE__, ret);
@@ -1207,6 +1228,7 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
     p_bt->iccm_buf = &fw_entry->data[ICCM_ROM_SIZE + 8];
     p_bt->dccm_buf = &fw_entry->data[iccm_size + 8];
 
+    BTI("pmu %#x\n",amlbt_sdio_read_word(0xf03078));
     ret = amlbt_sdio_download_firmware(p_bt);
     release_firmware(fw_entry);
     if (ret != 0)
@@ -1225,8 +1247,8 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
     amlbt_sdio_write_word(REG_PMU_POWER_CFG, reg);
 
     reg = amlbt_sdio_read_word(RG_AON_A53);
-    reg &= 0xff4f0000;
-    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23));
+    reg &= 0xf74f0000;
+    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23) | (p_bt->pta_enable << 27));
     reg |= (((p_bt->edr_digit_gain & 0xff) << 8) | (p_bt->br_digit_gain & 0xff));
     amlbt_sdio_write_word(RG_AON_A53, reg);
 
@@ -1236,7 +1258,13 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
     amlbt_sdio_write_word(RG_AON_A59, reg);
 
     amlbt_sdio_write_word(REG_DEV_RESET, 0);
-    p_bt->firmware_start = 1;
+    BTI("start bt cpu ok!\n");
+    usleep_range(50000, 50000);
+    BTI("pc1:%#x\n", amlbt_sdio_read_word(REG_FW_PC));
+    usleep_range(10000, 10000);
+    BTI("pc2:%#x\n", amlbt_sdio_read_word(REG_FW_PC));
+    usleep_range(10000, 10000);
+    BTI("pc3:%#x\n", amlbt_sdio_read_word(REG_FW_PC));
     p_bt->iccm_buf = NULL;
     p_bt->dccm_buf = NULL;
     return 0;
@@ -1265,6 +1293,7 @@ static void amlbt_show_fw_debug_info(void)
 static int amlbt_sdio_fops_open(struct inode *inode, struct file *file)
 {
     int ret = 0;
+    w2_sdio_bt_t *p_sdio = &sdio_bt;
     BTI("%s, version:%s \n", __func__, AML_W2S_VERSION);
 
     file->private_data = &sdio_bt;
@@ -1287,7 +1316,7 @@ static int amlbt_sdio_fops_open(struct inode *inode, struct file *file)
         amlbt_sdio_unregister();
         return -EIO;
     }
-    amlbt_show_fw_debug_info();
+    p_sdio->firmware_start = 1;
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
     amlbt_bind_bus();
 #endif
@@ -1302,8 +1331,6 @@ static int amlbt_sdio_fops_close(struct inode *inode, struct file *file)
     amlbt_show_fw_debug_info();
     amlbt_unregister_interrupt_gpio(&sdio_bt);
     amlbt_sdio_res_deinit(&sdio_bt);
-    amlbt_aon_addr_bit_clr(RG_AON_A24, 24); //firmware currently not used
-    amlbt_sdio_write_word(RG_AON_A15, 0);
     if (!sdio_bt.shutdown_value)
     {
         amlbt_sdio_unregister();

@@ -98,7 +98,7 @@ Command FIFO, start:0x00518000, end:0x00519000, length:4096 bytes
 #define USB_TX_Q_LEN            (1032)
 #define USB_RX_Q_LEN            (1032)
 #define POLL_TOTAL_LEN          (2364)  //2048 + 316 bytes
-#define RC_MANFDATA_LEN         (6*8)
+#define RC_MANFDATA_LEN         (256)
 
 #define HI_USB_RX_Q_ADDR        0x00500000  //length:4096 bytes
 #define HI_USB_TX_Q_ADDR        0x00508000  //length:4096 bytes
@@ -132,8 +132,8 @@ Command FIFO, start:0x00518000, end:0x00519000, length:4096 bytes
 #define TX_Q_MAX_PRIO           0xFFFFFFFF
 #define DRIVER_FW_STATUS        0x005101fc
 #define SRAM_FD_INIT_FLAG       (1 << 1)
-#define FIFO_FW_MANFDATA_ADDR   (HI_USB_EVENT_Q_ADDR + POLL_TOTAL_LEN + RC_MANFDATA_LEN + 4) //addr 0x514970 usb bulk 16 bit alignment
-#define FIFO_FW_MAC_ADDR        (HI_USB_EVENT_Q_ADDR + POLL_TOTAL_LEN + 2*RC_MANFDATA_LEN + 4) //addr 0x5149a0 usb bulk 16 bit alignment
+#define FIFO_FW_MANFDATA_ADDR   0x514970 //addr 0x514970 usb bulk 16 bit alignment,mandata len 256bit
+#define FIFO_FW_MAC_ADDR        0x514a70 //addr 0x514a70 usb bulk 16 bit alignment, mac len 6bit
 
 enum bt_polling_interval {
     POLLING_LEVEL_1 = 1000000,
@@ -148,12 +148,12 @@ enum bt_rx_state {
     HCI_RX_FATAL,
 };
 
-#define AML_BT_CHAR_DEVICE_NAME     "aml_btusb"
-#define AML_BT_FIRMWARE_NAME        "w2_bt_fw_usb.bin"
-#define AML_BT_FIRMWARE_TXT_NAME    "w2_bt_fw_usb.txt"
-#define AML_BT_FIRMWARE_FT_NAME     "w2_bt_fw_usb_test.bin"
-
-#define AML_BT_CONFIG_NAME   "aml_bt.conf"
+#define AML_BT_CHAR_DEVICE_NAME          "aml_btusb"
+#define AML_BT_CONFIG_NAME               "aml_bt.conf"
+#define AML_BT_FIRMWARE_NAME             "w2_bt_fw_usb.bin"
+#define AML_BT_REVC_FIRMWARE_NAME        "w2_bt_revC_fw_usb.bin"
+#define AML_BT_FIRMWARE_FT_NAME          "w2_bt_fw_usb_test.bin"
+#define AML_BT_REVC_FIRMWARE_FT_NAME     "w2_bt_revC_fw_usb_test.bin"
 
 #define ICCM_SIZE   0x40000
 #define DCCM_SIZE   0x20000
@@ -318,6 +318,7 @@ extern struct usb_device *g_udev;
 static struct crg_msc_cbw *g_cmd_buf;
 extern struct aml_bus_state_detect bus_state_detect;
 extern struct aml_pm_type g_wifi_pm;
+extern unsigned int g_aml_device_id;
 
 //extern unsigned char aml_wifi_detect_bt_status __attribute__((weak));
 
@@ -365,6 +366,7 @@ static void amlbt_usb_fw_rx_work(struct work_struct *work);
 //hrtimer
 static enum hrtimer_restart amlbt_hrtime(struct hrtimer *timer);
 static int amlbt_hrtimer_start(w2_usb_bt_new_t *p_bt);
+static void amlbt_w2u_resume_work(struct work_struct *work);
 
 static void amlbt_release(struct device *dev)
 {
@@ -693,7 +695,7 @@ static int auc_write_sram_by_ep(unsigned char *pdata, unsigned int addr, unsigne
     if (0)
     {
         memset(g_cmd_buf, 0, sizeof(*g_cmd_buf));
-        auc_build_cbw_add_data(g_cmd_buf, AML_XFER_TO_DEVICE, len, CMD_WRITE_SRAM, addr, 0, len,pdata);
+        auc_build_cbw_add_data(g_cmd_buf, AML_XFER_TO_DEVICE, len, CMD_WRITE_SRAM, addr, 0, len, pdata);
         /* cmd stage */
         ret = usb_bulk_msg(g_udev, usb_sndbulkpipe(g_udev, ep), (void *)g_cmd_buf, sizeof(*g_cmd_buf), &actual_length, AML_USB_CONTROL_MSG_TIMEOUT);
         if (ret) {
@@ -928,7 +930,7 @@ static int amlbt_aon_addr_bit_get(unsigned int addr, unsigned int bit)
 {
     unsigned int reg_value = 0;
     int bit_value = 0;
-    int ret = -1;
+    int ret;
 
     ret = amlbt_read_word(addr, USB_EP2, &reg_value);
     if (ret == -1)
@@ -991,12 +993,6 @@ static int amlbt_powersave_clear(void)
 {
     int wait_cnt = 0;
     int ret = 0;
-    // set bt open flag
-    ret = amlbt_aon_addr_bit_set(RG_AON_A24, 24);
-    if (ret != 0)
-    {
-        goto exit;
-    }
     // clear shutdown bit
     ret = amlbt_aon_addr_bit_clr(RG_AON_A24, 27);
     if (ret != 0)
@@ -1041,7 +1037,7 @@ static int amlbt_resume_fw(w2_usb_bt_new_t *p_bt)
 {
     int wait_cnt = 0;
     int retry_cnt = 0;
-    int ret = -1;
+    int ret;
     //wait usb bus ready
     //if ((atomic_read(&g_wifi_pm.bus_suspend_cnt) == 0 && (enum usb_udev_state)g_udev->state == USB_CONFIGURED)
     //                            || bus_state_detect.is_recy_ongoing)
@@ -1085,7 +1081,7 @@ wake_retry:
             }
         } while (ret);
         amlbt_clear_rclist_from_firmware();
-        schedule_work(&p_bt->write_work);
+        queue_work(p_bt->write_work_wq, &p_bt->write_work);
     }
 
     return ret;
@@ -1123,16 +1119,66 @@ static int amlbt_write_manfdata_to_firmware(w2_usb_bt_new_t *p_bt)
 {
     int ret = 0;
     int i = 0;
-    printk(KERN_CONT "manfdata:[ ");
-    for (; i < amlbt_dev.manfdata_len; i++)
-    {
-        printk(KERN_CONT "%#x ", p_bt->rc_manfdata[i]);
+    unsigned int total_len = 0;
+    unsigned char total_manf_data[RC_MANFDATA_LEN] = {0};
+    unsigned char p_manfdata[16][16] = {0};
+    size_t max_groups = 16;
+    unsigned char len = 0;
+    char line[128] = {0};
+    char tmp[8];
+    size_t pos = 0;
+    int b = 0;
+
+    if (p_bt->project & BIT(0))
+        memcpy(p_manfdata, p_bt->old_manfdata, sizeof(p_manfdata));
+    else
+        memcpy(p_manfdata, p_bt->new_manfdata, sizeof(p_manfdata));
+
+    BTI("Start writing %d groups (TLV) to firmware", p_bt->manfdata_len);
+
+    for (i = 0; i < p_bt->manfdata_len && i < max_groups; i++) {
+        len = p_manfdata[i][0] + 1;
+
+        if (len == 0 || len > 16) {
+            BTE("Invalid TLV length %u at group %d", len, i);
+            continue;
+        }
+
+        if ((total_len + len) > RC_MANFDATA_LEN) {
+            BTE("Buffer overflow at group %d! total_len=%u, len=%u",
+                i, total_len, len);
+            break;
+        }
+
+        memcpy(&total_manf_data[total_len], p_manfdata[i], len);
+        total_len += len;
+
+        memset(line, 0, sizeof(line));
+        pos = 0;
+        for (b = 0; b < len; b++) {
+            snprintf(tmp, sizeof(tmp), "%02X ", p_manfdata[i][b]);
+            pos += snprintf(line + pos, sizeof(line) - pos, "%s", tmp);
+        }
+        BTI("Group %d (len=%u): %s", i, len, line);
     }
-    printk(KERN_CONT "]");
-    ret = amlbt_write_sram(p_bt->rc_manfdata, (unsigned char *)FIFO_FW_MANFDATA_ADDR, RC_MANFDATA_LEN, USB_EP2);
-    BTI("rc manfdata end");
+
+    BTI("Total %u bytes TLV data to write", total_len);
+
+    printk(KERN_CONT "manfdata:[ ");
+    for (i = 0; i < total_len; i++)
+        printk(KERN_CONT "%02x ", total_manf_data[i]);
+    printk(KERN_CONT "]\n");
+
+    ret = amlbt_write_sram(total_manf_data,
+                           (unsigned char *)FIFO_FW_MANFDATA_ADDR,
+                           total_len, USB_EP2);
+
+    BTI("Write TLV manfdata done, total_len=%u, ret=%d", total_len, ret);
     return ret;
 }
+
+
+
 
 static int amlbt_write_macaddr_to_firmware(w2_usb_bt_new_t *p_bt)
 {
@@ -1311,11 +1357,26 @@ static void amlbt_res_deinit(w2_usb_bt_new_t *p_bt)
     unsigned int st_reg = 0;
     BTI("%s \n", __func__);
 
+
+    if (p_bt->write_work_wq != NULL)
+    {
+        flush_workqueue(p_bt->write_work_wq);
+        destroy_workqueue(p_bt->write_work_wq);
+        p_bt->write_work_wq = NULL;
+    }
+
     if (p_bt->rx_work_wq != NULL)
     {
         flush_workqueue(p_bt->rx_work_wq);
         destroy_workqueue(p_bt->rx_work_wq);
         p_bt->rx_work_wq = NULL;
+    }
+
+    if (p_bt->resume_wq != NULL)
+    {
+        flush_workqueue(p_bt->resume_wq);
+        destroy_workqueue(p_bt->resume_wq);
+        p_bt->resume_wq = NULL;
     }
 
     if (p_bt->usb_rx_buf != NULL)
@@ -1339,10 +1400,10 @@ static void amlbt_res_deinit(w2_usb_bt_new_t *p_bt)
         st_reg &= ~(SRAM_FD_INIT_FLAG);
         amlbt_write_word(DRIVER_FW_STATUS, st_reg, USB_EP2);
     }
-    if (!p_bt->shutdown_value)
-    {
-        g_bt_shutdown_func = NULL;
-    }
+    //if (!p_bt->shutdown_value)
+    //{
+    //    g_bt_shutdown_func = NULL;
+    //}
     //dr skb deinit
     spin_lock(&(p_bt->dr_type_skb_queue_lock));
     skb_queue_purge(&p_bt->dr_type_skb_queue);
@@ -1363,7 +1424,6 @@ static void amlbt_res_deinit(w2_usb_bt_new_t *p_bt)
     mutex_destroy(&p_bt->bt_credit_mutex);
     mutex_destroy(&p_bt->bt_debug_mutex);
 
-    cancel_work_sync(&p_bt->write_work);
     p_bt->firmware_start = 0;
     p_bt->dr_state = 0;
     hrtimer_cancel(&p_bt->poll_timer);
@@ -1375,6 +1435,7 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
     unsigned int i = 0;
     unsigned int st_reg = 0;
     unsigned int tx_info[USB_TX_Q_NUM * 4] = {0};
+    unsigned char buf[2*RC_MANFDATA_LEN] = {0};
 
     BTI("%s \n", __func__);
 
@@ -1395,25 +1456,42 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
     p_bt->recovery_value= 0;
     p_bt->credit = 8;
     p_bt->system = 1;
+    p_bt->project = 0;
+    p_bt->manf_cnt = 0;
     p_bt->input_key = 0;
     p_bt->shutdown_value = 0;
     p_bt->wait_start = 0;
     p_bt->usb_irq_task_quit = 0;
+    amlbt_init_cmd_debug();
 
     //rx dr type skb init
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[USELESS_CALL:SUPPRESS] */
     spin_lock_init(&p_bt->dr_type_skb_queue_lock);
     skb_queue_head_init(&(p_bt->dr_type_skb_queue));
     //rx dr evt skb init
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[USELESS_CALL:SUPPRESS] */
     spin_lock_init(&p_bt->dr_evt_skb_queue_lock);
     skb_queue_head_init(&(p_bt->dr_evt_skb_queue));
     //rx dr data skb init
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[USELESS_CALL:SUPPRESS] */
     spin_lock_init(&p_bt->dr_data_skb_queue_lock);
     skb_queue_head_init(&(p_bt->dr_data_skb_queue));
     //tx dr skb init
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[USELESS_CALL:SUPPRESS] */
     spin_lock_init(&p_bt->dr_tx_skb_queue_lock);
     skb_queue_head_init(&(p_bt->dr_tx_skb_queue));
-    //tx task
-    INIT_WORK(&p_bt->write_work, amlbt_tx_dequeue_func);
 
     mutex_init(&p_bt->bt_credit_mutex);
     mutex_init(&p_bt->bt_debug_mutex);
@@ -1445,6 +1523,9 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
         BTE("%s:%d fw event fifo init failed!\n", __func__, __LINE__);
         goto error;
     }
+    //mac & rclist & mandata addr init
+    amlbt_write_sram(buf, (unsigned char *)FIFO_FW_RC_LIST_ADDR, sizeof(buf), USB_EP2);
+
     //fw data fifo init
     if (NULL == amlbt_fifo_init(&p_bt->fw_data_fifo, FIFO_FW_DATA_LEN, (unsigned char *)FIFO_FW_DATA_ADDR,
             FIFO_FW_DATA_R, FIFO_FW_DATA_W))
@@ -1488,15 +1569,82 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
     {
         g_bt_shutdown_func = amlbt_shutdown_func;
     }
-    p_bt->rx_work_wq = create_singlethread_workqueue("rx_work_wq");
+    INIT_WORK(&p_bt->write_work, amlbt_tx_dequeue_func);
     INIT_WORK(&p_bt->rx_work, amlbt_usb_fw_rx_work);
+    INIT_WORK(&p_bt->resume_work, amlbt_w2u_resume_work);
     hrtimer_init(&p_bt->poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
     p_bt->poll_timer.function = amlbt_hrtime;
+    p_bt->write_work_wq = create_singlethread_workqueue("write_work_wq");
+    if (p_bt->write_work_wq == NULL)
+    {
+        BTE("%s:%d write_work_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
+    p_bt->rx_work_wq = create_singlethread_workqueue("rx_work_wq");
+    if (p_bt->rx_work_wq == NULL)
+    {
+        BTE("%s:%d rx_work_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
+    p_bt->resume_wq = create_singlethread_workqueue("resume_wq");
+    if (p_bt->resume_wq == NULL)
+    {
+        BTE("%s:%d resume_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
     return 0;
 error:
     amlbt_res_deinit(p_bt);
 
     return -1;
+}
+
+static void amlbt_w2u_resume_work(struct work_struct *work)
+{
+    int ret = 0;
+    int wait_cnt = 0;
+    w2_usb_bt_new_t *p_bt = &amlbt_dev;
+    unsigned int key_value;
+
+    BTI("%s %#x,%#x\n", __func__, p_bt->firmware_start, p_bt->dr_state);
+    BTI("g_wifi_pm.bus_suspend_cnt:%#x\n", atomic_read(&g_wifi_pm.bus_suspend_cnt));
+    BTI("g_wifi_pm.drv_suspend_cnt:%#x\n", atomic_read(&g_wifi_pm.drv_suspend_cnt));
+    BTI("WAKE REASON %d\n", get_resume_method());
+
+    while ((atomic_read(&g_wifi_pm.bus_suspend_cnt) != 0))
+    {
+        usleep_range(10000, 10000);
+        wait_cnt++;
+        if (wait_cnt > 100)
+        {
+            BTF("wifi resume failed!!!!, %#x,%#x\n", atomic_read(&g_wifi_pm.bus_suspend_cnt),
+                atomic_read(&g_wifi_pm.drv_suspend_cnt));
+            break ;
+        }
+    }
+
+    amlbt_drv_state_set(BT_DRV_STATE_RESUME);
+    amlbt_drv_state_clr(BT_DRV_STATE_SUSPEND);
+#ifdef  CONFIG_AMLOGIC_GX_SUSPEND
+    if (((get_resume_method() != REMOTE_WAKEUP) && (get_resume_method() != BT_WAKEUP))
+                        && (get_resume_method() != REMOTE_CUS_WAKEUP))
+    {
+        p_bt->input_key = 1;
+    }
+#endif
+    ret = amlbt_read_word(RG_AON_A17, USB_EP2, &key_value);
+    if (ret != 0)
+    {
+        BTE("Read key value Failed : %d\n", ret);
+    }
+    BTI("reg value: %#x, key value:%#x\n", key_value, ((key_value >> 5) & 0x3));
+    ret = amlbt_resume_fw(p_bt);
+    if (ret == -1)
+    {
+        BTE("%s:%d resume fw failed! \n", __func__, __LINE__);
+    }
+    amlbt_drv_state_clr(BT_DRV_STATE_RESUME);
+    queue_work(p_bt->write_work_wq, &p_bt->write_work);
 }
 
 static int amlbt_create_device(w2_usb_bt_new_t *p_bt)
@@ -1652,7 +1800,12 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
     if (p_bt->dr_state == 0)
     {
-        schedule_work(&amlbt_dev.rx_work);
+        queue_work(p_bt->rx_work_wq, &p_bt->rx_work);
+        amlbt_irq_use_debug();
+    }
+    else
+    {
+        amlbt_irq_unuse_debug();
     }
     return IRQ_HANDLED;
 }
@@ -1705,6 +1858,7 @@ static void amlbt_unregister_interrupt_gpio(w2_usb_bt_new_t *p_bt)
 {
     if (p_bt->irq > 0)
     {
+        BTI("%s free irq %d success!\n", __func__, p_bt->irq);
         free_irq(p_bt->irq, p_bt->dev_device);
         p_bt->irq = -1;
     }
@@ -1805,29 +1959,44 @@ static int amlbt_resume(struct platform_device *dev)
     //unsigned long timeout = msecs_to_jiffies(2000);
     int ret = 0;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
+    unsigned int key_value;
 
     BTI("%s %#x,%#x\n", __func__, p_bt->firmware_start, p_bt->dr_state);
 
     if (p_bt->firmware_start && !(p_bt->dr_state & BT_DRV_STATE_RECOVERY))
     {
-        amlbt_drv_state_set(BT_DRV_STATE_RESUME);
-        amlbt_drv_state_clr(BT_DRV_STATE_SUSPEND);
-        BTI("%s start\n", __func__);
+        if ((atomic_read(&g_wifi_pm.bus_suspend_cnt) != 0))
+        {
+            BTW("%s failed, start resume work!\n", __func__);
+            queue_work(p_bt->resume_wq, &p_bt->resume_work);
+        }
+        else
+        {
+            amlbt_drv_state_set(BT_DRV_STATE_RESUME);
+            amlbt_drv_state_clr(BT_DRV_STATE_SUSPEND);
+            BTI("%s start\n", __func__);
 #ifdef  CONFIG_AMLOGIC_GX_SUSPEND
-        BTI("WAKE REASON %d\n", get_resume_method());
-        if (((get_resume_method() != REMOTE_WAKEUP) && (get_resume_method() != BT_WAKEUP))
-                            && (get_resume_method() != REMOTE_CUS_WAKEUP))
-        {
-            p_bt->input_key = 1;
-        }
+            BTI("WAKE REASON %d\n", get_resume_method());
+            if (((get_resume_method() != REMOTE_WAKEUP) && (get_resume_method() != BT_WAKEUP))
+                                && (get_resume_method() != REMOTE_CUS_WAKEUP))
+            {
+                p_bt->input_key = 1;
+            }
 #endif
-        ret = amlbt_resume_fw(p_bt);
-        if (ret == -1)
-        {
-            BTE("%s:%d resume fw failed! \n", __func__, __LINE__);
-            ret = 0; //SWPL-222378 use-after-free
+            ret = amlbt_read_word(RG_AON_A17, USB_EP2, &key_value);
+            if (ret != 0)
+            {
+                BTE("Read key value Failed : %d\n", ret);
+            }
+            BTI("reg value: %#x, key value:%#x\n", key_value, ((key_value >> 5) & 0x3));
+            ret = amlbt_resume_fw(p_bt);
+            if (ret == -1)
+            {
+                BTE("%s:%d resume fw failed! \n", __func__, __LINE__);
+                ret = 0; //SWPL-222378 use-after-free
+            }
+            amlbt_drv_state_clr(BT_DRV_STATE_RESUME);
         }
-        amlbt_drv_state_clr(BT_DRV_STATE_RESUME);
     }
 
     BTI("%s end\n", __func__);
@@ -1963,32 +2132,78 @@ error:
     return ret;
 }
 
-static int parse_int_value(char *start, const char *key, int *value, unsigned char *str)
+static void amlbt_get_manfdata(const char *ptr, const char *key)
+{
+    w2_usb_bt_new_t *p_bt = &amlbt_dev;
+    unsigned char (*target)[16] = NULL;
+    size_t max_groups = 16;
+    size_t max_bytes_per_group = 16;
+    size_t len = strlen(ptr);
+    size_t group = 0;
+    size_t byte = 0;
+    char sub_str[3] = {0};
+    size_t i = 0;
+    size_t g = 0;
+    char line[256] = {0};
+    char tmp[8];
+    size_t pos = 0;
+    size_t b = 0;
+
+    if (strcmp(key, "W1UManfData") == 0)
+        target = p_bt->new_manfdata;
+    else if (strcmp(key, "PattData") == 0)
+        target = p_bt->old_manfdata;
+    else {
+        BTE("amlbt_get_manfdata key value error!\n");
+        return;
+    }
+
+    BTI("PTR %s len %zu", ptr, len);
+
+    for (i = 0; i + 1 < len && group < max_groups; ) {
+        if (ptr[i] == ' ') {
+            group++;
+            byte = 0;
+            i++;
+            continue;
+        }
+
+        if (byte >= max_bytes_per_group)
+            break;
+
+        sub_str[0] = ptr[i];
+        sub_str[1] = ptr[i+1];
+        target[group][byte++] = (unsigned char)simple_strtoul(sub_str, NULL, 16);
+        i += 2;
+    }
+
+    p_bt->manfdata_len = group + 1;
+    BTI("Parsed %zu groups", p_bt->manfdata_len);
+
+    for (g = 0; g < p_bt->manfdata_len; g++) {
+        memset(line, 0, sizeof(line));
+        pos = 0;
+        for (b = 0; b < max_bytes_per_group; b++) {
+            if (b > 0 && target[g][b] == 0 && target[g][b-1] == 0)
+                break;
+            snprintf(tmp, sizeof(tmp), "%02X ", target[g][b]);
+            pos += snprintf(line + pos, sizeof(line) - pos, "%s", tmp);
+        }
+        BTI("Group %zu: %s", g, line);
+    }
+}
+
+static int parse_int_value(char *start, const char *key, int *value)
 {
     size_t key_len = strlen(key);
-    size_t manflen = 0;
-    int i = 0;
-    int j = 0;
     char *ptr = NULL;
-    char sub_str[3] = {0};
+
     if (strncmp(start, key, key_len) == 0 && start[key_len] == '=')
     {
         ptr = (start + key_len + 1);
-        if (strcmp(key, "ManfData") == 0)
+        if (strcmp(key, "W1UManfData") == 0 || strcmp(key, "PattData") == 0)
         {
-            manflen = strlen(ptr);
-            BTI("PTR %s len %d", ptr, manflen);
-            for (; i < manflen; i+=2,j++)
-            {
-                sub_str[0] = ptr[i];
-                sub_str[1] = ptr[i+1];
-                str[j] = simple_strtoul(sub_str, NULL, 16);
-                if (*(ptr+i+2) == ' ')
-                {
-                    i += 1;
-                }
-            }
-            amlbt_dev.manfdata_len = j;
+            amlbt_get_manfdata(ptr, key);
         }
         else
         {
@@ -2037,52 +2252,67 @@ static int amlbt_load_conf(w2_usb_bt_new_t *p_bt)
         *line_end = '\0';  // Null-terminate the current line
 
         // Parse known keys
-        if (parse_int_value(line_start, "BtAntenna", &p_bt->antenna, NULL))
+        if (parse_int_value(line_start, "BtAntenna", &p_bt->antenna))
         {
             BTI("Parsed BtAntenna: %d\n", p_bt->antenna);
         }
-        else if (parse_int_value(line_start, "FirmwareMode", &p_bt->fw_mode, NULL))
+        else if (parse_int_value(line_start, "FirmwareMode", &p_bt->fw_mode))
         {
             BTI("Parsed FirmwareMode: %d\n", p_bt->fw_mode);
         }
-        else if (parse_int_value(line_start, "BtSink", &p_bt->bt_sink, NULL)) {
+        else if (parse_int_value(line_start, "BtSink", &p_bt->bt_sink)) {
             BTI("Parsed BtSink: %d\n", p_bt->bt_sink);
         }
-        else if (parse_int_value(line_start, "ChangePinMux", &p_bt->pin_mux, NULL))
+        else if (parse_int_value(line_start, "PtaEnable", &p_bt->pta_enable)) {
+            BTI("Parsed PtaEnable: %d\n", p_bt->pta_enable);
+        }
+        else if (parse_int_value(line_start, "ChangePinMux", &p_bt->pin_mux))
         {
             BTI("Parsed ChangePinMux: %d\n", p_bt->pin_mux);
         }
-        else if (parse_int_value(line_start, "BrDigitGain", &p_bt->br_digit_gain, NULL))
+        else if (parse_int_value(line_start, "BrDigitGain", &p_bt->br_digit_gain))
         {
             BTI("Parsed BrDigitGain: %d\n", p_bt->br_digit_gain);
         }
-        else if (parse_int_value(line_start, "EdrDigitGain", &p_bt->edr_digit_gain, NULL))
+        else if (parse_int_value(line_start, "EdrDigitGain", &p_bt->edr_digit_gain))
         {
             BTI("Parsed EdrDigitGain: %d\n", p_bt->edr_digit_gain);
         }
-        else if (parse_int_value(line_start, "Btfwlog", &p_bt->fw_log, NULL))
+        else if (parse_int_value(line_start, "Btfwlog", &p_bt->fw_log))
         {
             BTI("Parsed Btfwlog: %d\n", p_bt->fw_log);
         }
-        else if (parse_int_value(line_start, "Btlog", &p_bt->driver_log, NULL))
+        else if (parse_int_value(line_start, "Btlog", &p_bt->driver_log))
         {
             BTI("Parsed Btlog: %d\n", p_bt->driver_log);
         }
-        else if (parse_int_value(line_start, "Btfactory", &p_bt->factory, NULL))
+        else if (parse_int_value(line_start, "Btfactory", &p_bt->factory))
         {
             BTI("Parsed Btfactory: %d\n", p_bt->factory);
         }
-        else if (parse_int_value(line_start, "ManfData", NULL, p_bt->rc_manfdata))
+        else if (parse_int_value(line_start, "Manfcnt", &p_bt->manf_cnt))
         {
-            BTI("Parsed ManfData len: %d\n", p_bt->manfdata_len);
+            BTI("Parsed Manfcnt: %d\n", p_bt->manf_cnt);
         }
-        else if (parse_int_value(line_start, "Btsystem", &p_bt->system, NULL))
+        else if (parse_int_value(line_start, "W1UManfData", NULL))
+        {
+            BTI("Parsed W1UManfData len: %d\n", p_bt->manfdata_len);
+        }
+        else if (parse_int_value(line_start, "Btsystem", &p_bt->system))
         {
             BTI("Parsed Btsystem: %d\n", p_bt->system);
         }
-        else if (parse_int_value(line_start, "BtIsolation", &p_bt->isolation, NULL))
+        else if (parse_int_value(line_start, "BtIsolation", &p_bt->isolation))
         {
             BTI("Parsed isolatvalue: %d\n", p_bt->isolation);
+        }
+        else if (parse_int_value(line_start, "BtProject", &p_bt->project))
+        {
+            BTI("Parsed BtProject: %d\n", p_bt->project);
+        }
+        else if (parse_int_value(line_start, "PattData", NULL))
+        {
+            BTI("Parsed PattData: %d\n", p_bt->manfdata_len);
         }
         // Move to the next line
         pos = (line_end - data) + 1;
@@ -2099,26 +2329,24 @@ static int amlbt_load_firmware(w2_usb_bt_new_t *p_bt)
     const struct firmware *fw_entry = NULL;
     unsigned int iccm_size;
     unsigned int dccm_size;
+    const char *fw_name = NULL;
 
     if (!amlbt_ft_mode)
     {
-        BTI("Firmware load:%s\n", AML_BT_FIRMWARE_NAME);
-        ret = request_firmware(&fw_entry, AML_BT_FIRMWARE_NAME, p_bt->dev_device);
-        if (ret)
-        {
-            BTE("%s:%d Failed to load firmware: %d\n", __func__, __LINE__, ret);
-            return ret;
-        }
+        fw_name = ((g_aml_device_id == W2u_C_PRODUCT_AMLOGIC_EFUSE) ? \
+                AML_BT_REVC_FIRMWARE_NAME : AML_BT_FIRMWARE_NAME);
     }
     else
     {
-        BTI("Firmware load:%s\n", AML_BT_FIRMWARE_FT_NAME);
-        ret = request_firmware(&fw_entry, AML_BT_FIRMWARE_FT_NAME, p_bt->dev_device);
-        if (ret)
-        {
-            BTE("%s:%d Failed to load firmware: %d\n", __func__, __LINE__, ret);
-            return ret;
-        }
+        fw_name = ((g_aml_device_id == W2u_C_PRODUCT_AMLOGIC_EFUSE) ? \
+                AML_BT_REVC_FIRMWARE_FT_NAME : AML_BT_FIRMWARE_FT_NAME);
+    }
+    BTI("Firmware load:%s g_aml_device_id %#x\n", fw_name, g_aml_device_id);
+    ret = request_firmware(&fw_entry, fw_name, p_bt->dev_device);
+    if (ret)
+    {
+        BTE("%s:%d Failed to load firmware: %d\n", __func__, __LINE__, ret);
+        return ret;
     }
     BTI("Firmware [%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x]\n",
         fw_entry->data[0], fw_entry->data[1], fw_entry->data[2], fw_entry->data[3],
@@ -2130,6 +2358,7 @@ static int amlbt_load_firmware(w2_usb_bt_new_t *p_bt)
 
     p_bt->iccm_buf = &fw_entry->data[ICCM_ROM_SIZE + 8];
     p_bt->dccm_buf = &fw_entry->data[iccm_size + 8];
+    p_bt->rom_buf = &fw_entry->data[8];
 
     amlbt_write_word(REG_RAM_PD_SHUTDWONW_SW, 0, USB_EP2);
     ret = amlbt_download_firmware(p_bt);
@@ -2150,8 +2379,8 @@ static int amlbt_load_firmware(w2_usb_bt_new_t *p_bt)
     amlbt_write_word(REG_PMU_POWER_CFG, reg, USB_EP2);
 
     amlbt_read_word(RG_AON_A53, USB_EP2, &reg);
-    reg &= 0xff4f0000;
-    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23));
+    reg &= 0xf14f0000;
+    reg |= ((p_bt->pin_mux << 20) | (p_bt->factory << 21) | (p_bt->system << 23) | (p_bt->project << 25) | (p_bt->pta_enable << 27));
     reg |= (((p_bt->edr_digit_gain & 0xff) << 8) | (p_bt->br_digit_gain & 0xff));
     amlbt_write_word(RG_AON_A53, reg, USB_EP2);
 
@@ -2164,6 +2393,7 @@ static int amlbt_load_firmware(w2_usb_bt_new_t *p_bt)
     p_bt->firmware_start = 1;
     p_bt->iccm_buf = NULL;
     p_bt->dccm_buf = NULL;
+    p_bt->rom_buf = NULL;
 
     return 0;
 }
@@ -2298,7 +2528,6 @@ static int amlbt_open(struct inode *inode, struct file *file)
 
 static int amlbt_close(struct inode *inode, struct file *file)
 {
-    int ret = 0;
     w2_usb_bt_new_t *p_bt = (w2_usb_bt_new_t *)file->private_data;
 
     if (p_bt->firmware_start && !amlbt_ft_mode)
@@ -2312,15 +2541,7 @@ static int amlbt_close(struct inode *inode, struct file *file)
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
         amlbt_unbind_bus();
 #endif
-        ret = amlbt_aon_addr_bit_clr(RG_AON_A24, 24); //firmware currently not used
-        if (ret != 0)
-        {
-            amlbt_res_deinit(&amlbt_dev);
-            return 0;
-        }
-
         amlbt_res_deinit(&amlbt_dev);
-        amlbt_write_word(RG_AON_A15, 0, USB_EP2);
     }
 
     BTI("BT closed\n");
@@ -2331,9 +2552,11 @@ static int amlbt_split_type_packets(unsigned char *type_buff, unsigned int type_
 {
     unsigned int offset = 0;
     struct sk_buff *type_skb = NULL;
+    struct sk_buff *skb = NULL;
     unsigned char *ptr = NULL;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     unsigned int current_size = 0;
+    int ret = 0;
 
     BTP("%s type_size %d\n", __func__, type_size);
     while (offset < type_size)
@@ -2341,25 +2564,36 @@ static int amlbt_split_type_packets(unsigned char *type_buff, unsigned int type_
         current_size = (type_size - offset >= 4) ? 4 : type_size - offset;
         BTP("current_size %d\n", current_size);
         // alloc skb
+        /* coverity[var_assign:SUPPRESS] */
+        /* coverity[alloc_fn:SUPPRESS] */
         type_skb = alloc_skb(current_size, GFP_KERNEL);
         if (!type_skb)
         {
             BTE("%s:%d Failed to allocate type skb\n", __func__, __LINE__);
+            ret = -ENOMEM;
             goto error;
         }
         BTD("type_skb %p len %d", type_skb, type_skb->len);
+
+        /* coverity[noescape:SUPPRESS] */
+        if (skb_tailroom(type_skb) < current_size) {
+            BTE("%s skb_tailroom(skb) failed!\n", __func__);
+            ret = -ENOSPC;
+            goto free_skb;
+        }
 
         // copy type data to skb
         ptr = skb_put_data(type_skb, &type_buff[offset], current_size);
         if (!ptr)
         {
             BTE("%s:%d Failed to copy data to type skb\n", __func__, __LINE__);
-            kfree_skb(type_skb);
-            goto error;
+            ret = -EFAULT;
+            goto free_skb;
         }
-        /* coverity[leaked_storage] */  // skb_queue_tail() takes ownership
+        // skb_queue_tail() takes ownership
         // lock and add skb to queue tail
         spin_lock(&p_bt->dr_type_skb_queue_lock);
+        /* coverity[leaked_storage:SUPPRESS] */
         __skb_queue_tail(skb_queue, type_skb);
         spin_unlock(&p_bt->dr_type_skb_queue_lock);
 
@@ -2369,25 +2603,36 @@ static int amlbt_split_type_packets(unsigned char *type_buff, unsigned int type_
     }
 
     return 0;
+free_skb:
+    /* coverity[noescape:SUPPRESS] */
+    kfree_skb(type_skb);
 error:
     spin_lock(&p_bt->dr_type_skb_queue_lock);
-    while ((type_skb = __skb_dequeue(skb_queue)))
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[overwrite_var:SUPPRESS] */
+    /* coverity[leaked_storage:SUPPRESS] */
+    while ((skb = __skb_dequeue(skb_queue)))
     {
-        kfree_skb(type_skb);
+        kfree_skb(skb);
+        skb = NULL;
     }
     spin_unlock(&p_bt->dr_type_skb_queue_lock);
-
-    return -EFAULT;
+    /* coverity[leaked_storage:SUPPRESS] */
+    return ret;
 }
 
 static int amlbt_split_event_packets(unsigned char *event_buff, unsigned int event_size, struct sk_buff_head *skb_queue)
 {
     unsigned int offset = 0;
     struct sk_buff *event_skb = NULL;
+    struct sk_buff *skb = NULL;
     unsigned char *ptr = NULL;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     unsigned int event_len = 0;
     unsigned int aligned_len = 0;
+    int ret = 0;
 
     BTP("%s event_size %d\n", __func__, event_size);
     while (offset < event_size)
@@ -2401,31 +2646,43 @@ static int amlbt_split_event_packets(unsigned char *event_buff, unsigned int eve
         if (offset + aligned_len > event_size)
         {
             BTF("Incomplete event packet detected at offset %u\n", offset);
+            ret = -ENOMEM;
             goto error;
         }
 
         // use aligned_len alloc skb
+        /* coverity[var_assign:SUPPRESS] */
+        /* coverity[alloc_fn:SUPPRESS] */
         event_skb = alloc_skb(aligned_len, GFP_KERNEL);
         if (!event_skb)
         {
             BTF("Failed to allocate skb for event at offset %u\n", offset);
+            ret = -ENOMEM;
             goto error;
         }
 
         BTD("event_skb %p len %d", event_skb, event_skb->len);
         BTD("skb_tailroom: %zu, data_len: %u, data_pointer: %p\n",skb_tailroom(event_skb), aligned_len, &event_buff[offset]);
 
+        /* coverity[noescape:SUPPRESS] */
+        if (skb_tailroom(event_skb) < aligned_len) {
+            BTE("%s skb_tailroom(skb) failed!\n", __func__);
+            ret = -ENOSPC;
+            goto free_skb;
+        }
+
         // copy event data to skb buf use aligned_len
         ptr = skb_put_data(event_skb, &event_buff[offset], aligned_len);
         if (!ptr)
         {
             BTE("%s:%d Failed to copy data to event skb\n", __func__, __LINE__);
-            kfree_skb(event_skb);
-            goto error;
+            ret = -EFAULT;
+            goto free_skb;
         }
-        /* coverity[leaked_storage] */  // skb_queue_tail() takes ownership
+          // skb_queue_tail() takes ownership
         // add skb to queue
         spin_lock(&p_bt->dr_evt_skb_queue_lock);
+        /* coverity[leaked_storage:SUPPRESS] */
         __skb_queue_tail(skb_queue, event_skb);
         spin_unlock(&p_bt->dr_evt_skb_queue_lock);
 
@@ -2435,25 +2692,37 @@ static int amlbt_split_event_packets(unsigned char *event_buff, unsigned int eve
     }
 
     return 0;
+free_skb:
+    /* coverity[noescape:SUPPRESS] */
+    kfree_skb(event_skb);
 error:
     spin_lock(&p_bt->dr_evt_skb_queue_lock);
-    while ((event_skb = __skb_dequeue(skb_queue)))
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[overwrite_var:SUPPRESS] */
+    /* coverity[leaked_storage:SUPPRESS] */
+    while ((skb = __skb_dequeue(skb_queue)))
     {
-        kfree_skb(event_skb);
+        kfree_skb(skb);
+        skb = NULL;
     }
     spin_unlock(&p_bt->dr_evt_skb_queue_lock);
-    return -EFAULT;
+    /* coverity[leaked_storage:SUPPRESS] */
+    return ret;
 }
 
 static int amlbt_split_acl_packets(unsigned char *acl_buff, unsigned int acl_size, struct sk_buff_head *skb_queue)
 {
     unsigned int offset = 0;
     struct sk_buff *data_skb = NULL;
+    struct sk_buff *skb = NULL;
     unsigned char *ptr = NULL;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     unsigned int data_len = 0;
     unsigned int packet_len = 0;
     unsigned int aligned_len = 0;
+    int ret = 0;
 
     BTP("%s acl_size %d\n", __func__, acl_size);
     while (offset < acl_size)// if one packet can delete while (offset < acl_size)
@@ -2479,29 +2748,42 @@ static int amlbt_split_acl_packets(unsigned char *acl_buff, unsigned int acl_siz
         if (offset + aligned_len > acl_size)
         {
             BTF("Incomplete ACL packet detected at offset %u\n", offset);
+            ret = -ENOMEM;
             goto error;
         }
 
         // use aligned_len alloc skb
+        /* coverity[var_assign:SUPPRESS] */
+        /* coverity[alloc_fn:SUPPRESS] */
         data_skb = alloc_skb(aligned_len, GFP_KERNEL);
         if (!data_skb)
         {
             BTF("Failed to allocate skb for ACL packet at offset %u\n", offset);
+            ret = -ENOMEM;
             goto error;
         }
+        /* coverity[noescape:SUPPRESS] */
         BTD("data_skb %p len %d", data_skb, data_skb->len);
+
+        /* coverity[noescape:SUPPRESS] */
+        if (skb_tailroom(data_skb) < aligned_len) {
+            BTE("%s skb_tailroom(skb) failed!\n", __func__);
+            ret = -ENOSPC;
+            goto free_skb;
+        }
 
         // copy event data to skb buf use aligned_len
         ptr = skb_put_data(data_skb, &acl_buff[offset], aligned_len);
         if (!ptr)
         {
             BTE("%s:%d Failed to copy data to event skb\n", __func__, __LINE__);
-            kfree_skb(data_skb);
-            goto error;
+            ret = -EFAULT;
+            goto free_skb;
         }
-        /* coverity[leaked_storage] */  // skb_queue_tail() takes ownership
+          // skb_queue_tail() takes ownership
         // add skb to queue
         spin_lock(&p_bt->dr_data_skb_queue_lock);
+        /* coverity[leaked_storage:SUPPRESS] */
         __skb_queue_tail(skb_queue, data_skb);
         spin_unlock(&p_bt->dr_data_skb_queue_lock);
 
@@ -2511,19 +2793,35 @@ static int amlbt_split_acl_packets(unsigned char *acl_buff, unsigned int acl_siz
     }
 
     return 0;
+free_skb:
+    /* coverity[noescape:SUPPRESS] */
+    kfree_skb(data_skb);
 error:
     spin_lock(&p_bt->dr_data_skb_queue_lock);
-    while ((data_skb = __skb_dequeue(skb_queue)))
+    /*
+     * Describe the reason for the coverity ignore.
+     */
+    /* coverity[overwrite_var:SUPPRESS] */
+    /* coverity[leaked_storage:SUPPRESS] */
+    while ((skb = __skb_dequeue(skb_queue)))
     {
-        kfree_skb(data_skb);
+        kfree_skb(skb);
+        skb = NULL;
     }
     spin_unlock(&p_bt->dr_data_skb_queue_lock);
-    return -EFAULT;
+    /* coverity[leaked_storage:SUPPRESS] */
+    return ret;
 }
 
 static enum hrtimer_restart amlbt_hrtime(struct hrtimer *timer)
 {
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
+
+    if (p_bt->dr_state & BT_DRV_STATE_RECOVERY)
+    {
+        BTE("%s:%d bt recovery stop hrtime : %#x\n", __func__, __LINE__, p_bt->dr_state);
+        return HRTIMER_NORESTART;
+    }
 
     if (p_bt->dr_state & BT_DRV_STATE_WAIT_RECOVERY)
     {
@@ -2667,7 +2965,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
     type_size = gdsl_fifo_get_data(&read_fifo, type_buff, FIFO_FW_RX_TYPE_LEN);
     for (i = 0; i < type_size; i += 4)
     {
-        if (type_buff[i] != HCI_ACLDATA_PKT && type_buff[i] != HCI_EVENT_PKT)
+        if (type_buff[i] != HCI_ACLDATA_PKT && type_buff[i] != HCI_EVENT_PKT && type_buff[i] != HCI_ISO_PKT)
         {
             BTE("%s:%d type error!\n", __func__, __LINE__);
             BTE("type_size:%d, i :%d, type_buff:[%#x,%#x,%#x,%#x]", type_size, i,
@@ -2678,7 +2976,6 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
             return -1;
         }
     }
-    i = 0;
     BTP("type fifo %d:w %#lx, r %#lx\n", type_size, (unsigned long)p_bt->fw_type_fifo->w, (unsigned long)p_bt->fw_type_fifo->r);
     BTP("[%#x,%#x,%#x,%#x]\n", type_buff[0], type_buff[4], type_buff[8], type_buff[12]);
     p_bt->fw_type_fifo->r = read_fifo.r;
@@ -2702,8 +2999,13 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
     BTP("evt fifo:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_evt_fifo->w, (unsigned long)p_bt->fw_evt_fifo->r);
     if (evt_size)
     {
+        if (evt_size > FIFO_FW_EVT_LEN)
+        {
+            BTE("evt_size %#x \n", evt_size);
+            return -1;
+        }
         p_bt->fw_evt_fifo->r = read_fifo.r;
-        BTP("event: %d, %#x,%#x\n",evt_size, fw_read_buff[4], fw_read_buff[5]);
+        BTP("event: %d, %#x,%#x,%#x,%#x,%#x,%#x\n",evt_size, fw_read_buff[0], fw_read_buff[1],fw_read_buff[2], fw_read_buff[3],fw_read_buff[4], fw_read_buff[5]);
 
         if (-1 == amlbt_split_event_packets(fw_read_buff, evt_size, &p_bt->dr_evt_skb_queue))
         {
@@ -2741,9 +3043,14 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
         read_fifo.size = FIFO_FW_DATA_LEN;
         data_size = gdsl_fifo_get_data(&read_fifo, fw_read_buff, FIFO_FW_DATA_LEN);
     }
-    BTP("evt fifo:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_data_fifo->w, (unsigned long)p_bt->fw_data_fifo->r);
+    BTP("acl fifo:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_data_fifo->w, (unsigned long)p_bt->fw_data_fifo->r);
     if (data_size)
     {
+        if (data_size > FIFO_FW_DATA_LEN)
+        {
+            BTE("data_size %#x \n", data_size);
+            return -1;
+        }
         p_bt->fw_data_fifo->r = read_fifo.r;
         BTP("event: %d, %#x,%#x\n",data_size, fw_read_buff[6], fw_read_buff[7]);
 
@@ -2879,6 +3186,9 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
     unsigned int remain_len = 0;
     unsigned int iccm_base_addr = BT_ICCM_AHB_BASE + ICCM_ROM_SIZE;
     unsigned int dccm_base_addr = BT_DCCM_AHB_BASE;
+#ifdef ROM_CHECK
+    unsigned int rom_base_addr = BT_ICCM_AHB_BASE;
+#endif
     uint8_t *check_buf = kzalloc(DOWNLOAD_SIZE, GFP_DMA|GFP_ATOMIC);
 
     if (check_buf == NULL)
@@ -2886,13 +3196,45 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
         BTF("amlbt_download_firmware check_buf alloc failed!!!\n");
         return -1;
     }
-
     memset(check_buf, 0, DOWNLOAD_SIZE);
+    //rom check
+#ifdef ROM_CHECK
+    remain_len = ICCM_ROM_SIZE;
+    while (offset < ICCM_ROM_SIZE)
+    {
+        if (remain_len < DOWNLOAD_SIZE)
+        {
+            amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)rom_base_addr, remain_len, USB_EP2);
+            if (memcmp(check_buf, &p_bt->rom_buf[offset], remain_len))
+            {
+                BTE("Firmware rom check2 error! offset %#x\n", offset);
+                ret = -1;
+                goto error;
+            }
+            offset += remain_len;
+            rom_base_addr += remain_len;
+            BTD("amlbt_download_firmware rom1 offset %#x, write_len %#x\n", offset, remain_len);
+        }
+        else
+        {
+            amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)rom_base_addr, DOWNLOAD_SIZE, USB_EP2);
+            if (memcmp(check_buf, &p_bt->rom_buf[offset], DOWNLOAD_SIZE))
+            {
+                BTE("Firmware rom check error! offset %#x\n", offset);
+                ret = -1;
+                goto error;
+            }
+            offset += DOWNLOAD_SIZE;
+            remain_len -= DOWNLOAD_SIZE;
+            rom_base_addr += DOWNLOAD_SIZE;
+        }
+    }
+    BTI("Firmware rom check pass, offset %#x\n", offset);
+#endif
+    //download bt iccm
     remain_len = ICCM_SIZE;
-
-    //to do download bt fw
+    offset = 0;
     BTI("amlbt_download_firmware:iccm size %#x, remain_len %#x\n", ICCM_SIZE, remain_len);
-
     while (offset < ICCM_SIZE)
     {
         if (remain_len < DOWNLOAD_SIZE)
@@ -2931,7 +3273,7 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
     BTI("Firmware iccm check pass, offset %#x\n", offset);
     offset = 0;
     remain_len = DCCM_SIZE;
-    //to do download bt fw
+    //download bt dccm
     BTI("amlbt_download_firmware:dccm size %#x, remain_len %#x\n", DCCM_SIZE, remain_len);
     while (offset < DCCM_SIZE)
     {
@@ -3165,7 +3507,7 @@ static void amlbt_tx_dequeue_func(struct work_struct *work)
     struct sk_buff *skb = NULL;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     int ret = 0;
-    static unsigned char data_buf[HCI_MAX_FRAME_SIZE] = {0};
+    unsigned char *p;
 
     while (!skb_queue_empty(&p_bt->dr_tx_skb_queue))
     {
@@ -3175,26 +3517,34 @@ static void amlbt_tx_dequeue_func(struct work_struct *work)
 
         if (skb)
         {
+            if (skb->len < 1 || skb->len-1 > HCI_MAX_FRAME_SIZE) {
+                BTE("%s: invalid skb length %d\n", __func__, skb->len);
+                kfree_skb(skb);
+                continue;
+            }
+            p = skb->data;
+            skb_pull(skb, 1);
             BTP("%s skb %p len %d", __func__, skb, skb->len);
-            memcpy(data_buf, &skb->data[1], skb->len-1);
-            if (skb->data[0] == HCI_COMMAND_PKT)
+            //memcpy(data_buf, &skb->data[1], skb->len-1);
+            if (*p == HCI_COMMAND_PKT)
             {
-                ret = amlbt_send_hci_cmd(p_bt, data_buf, skb->len-1);
+                ret = amlbt_send_hci_cmd(p_bt, skb->data, skb->len);
                 if (ret != 0)
                 {
                     BTE("%s:%d Failed : %d\n", __func__, __LINE__, ret);
                     goto exit;
                 }
             }
-            else if (skb->data[0] == HCI_ACLDATA_PKT)
+            else if (*p == HCI_ACLDATA_PKT || *p == HCI_ISO_PKT)
             {
-                ret = amlbt_send_hci_data(p_bt, data_buf, skb->len-1);
+                ret = amlbt_send_hci_data(p_bt, skb->data, skb->len);
                 if (ret != 0)
                 {
                     BTE("%s:%d Failed : %d\n", __func__, __LINE__, ret);
                     goto exit;
                 }
             }
+            kfree_skb(skb);
         }
         else
         {
@@ -3208,7 +3558,6 @@ exit:
     if (skb)
     {
         kfree_skb(skb);
-        skb = NULL;
     }
     if (!(p_bt->dr_state & BT_DRV_STATE_WAIT_RECOVERY))
     {
@@ -3224,23 +3573,35 @@ static int amlbt_tx_enqueue(unsigned int type, unsigned char *buff, unsigned int
     unsigned char *ptr = NULL;
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     unsigned char type_byte;
+    int ret = 0;
 
     BTP("%s size %d\n", __func__, size);
 
     // use size + 1Bit type alloc skb
+    /* coverity[var_assign:SUPPRESS] */
+    /* coverity[alloc_fn:SUPPRESS] */
     skb = alloc_skb(size+1, GFP_KERNEL);
     if (!skb)
     {
         BTF("Failed to allocate skb for cmd \n");
-        return -1;
+        goto out;
+    }
+
+    /* coverity[noescape:SUPPRESS] */
+    if (skb_tailroom(skb) < size + 1) {
+        BTE("%s skb_tailroom(skb) failed!\n", __func__);
+        ret = -ENOSPC;
+        goto free_skb;
     }
 
     // copy type to skb buf
     type_byte = (unsigned char)type;
+    /* coverity[noescape:SUPPRESS] */
     ptr = skb_put_data(skb, &type_byte, sizeof(unsigned char));
     if (!ptr)
     {
         BTE("%s:%d Failed to copy data to skb\n", __func__, __LINE__);
+        ret = -EFAULT;
         goto free_skb;
     }
     // copy data to skb buf use size
@@ -3248,21 +3609,26 @@ static int amlbt_tx_enqueue(unsigned int type, unsigned char *buff, unsigned int
     if (!ptr)
     {
         BTE("%s:%d Failed to copy data to skb\n", __func__, __LINE__);
+        ret = -EFAULT;
         goto free_skb;
     }
-    /* coverity[leaked_storage] */  // skb_queue_tail() takes ownership
+    // skb_queue_tail() takes ownership
     // add skb to queue
     spin_lock(&p_bt->dr_tx_skb_queue_lock);
+    /*
+     * Describe the reason for the coverity ignore.
+    */
+    /* coverity[leaked_storage:SUPPRESS] */
     __skb_queue_tail(skb_queue, skb);
     spin_unlock(&p_bt->dr_tx_skb_queue_lock);
 
     return 0;
 free_skb:
-    if (skb)
-    {
-        kfree_skb(skb);
-    }
-    return -EFAULT;
+    /* coverity[noescape:SUPPRESS] */
+    kfree_skb(skb);
+out:
+    /* coverity[leaked_storage:SUPPRESS] */
+    return ret;
 }
 
 static ssize_t amlbt_write(struct file *file_p,
@@ -3333,7 +3699,7 @@ static ssize_t amlbt_write(struct file *file_p,
             }
         }
     }
-    else if (w_type == HCI_ACLDATA_PKT)
+    else if (w_type == HCI_ACLDATA_PKT || w_type == HCI_ISO_PKT)
     {
         mutex_lock(&p_bt->bt_credit_mutex);
         p_bt->credit--;
@@ -3349,7 +3715,7 @@ static ssize_t amlbt_write(struct file *file_p,
     if (p_bt->dr_state == 0)
     {
         //amlbt_drv_state_set(BT_DRV_STATE_SENDING);
-        schedule_work(&p_bt->write_work);
+        queue_work(p_bt->write_work_wq, &p_bt->write_work);
     }
 
     return count;
@@ -3375,7 +3741,7 @@ static ssize_t amlbt_read(struct file *file_p,
     if (!p_bt->firmware_start)
     {
         BTE("%s:%d p_bt->firmware_start == 0!\n", __func__, __LINE__);
-        return -EFAULT;
+        return 0;
     }
 
     BTD("rd %#x, conut %d\n", p_bt->rd_state, count);
@@ -3407,16 +3773,15 @@ static ssize_t amlbt_read(struct file *file_p,
             }
             else
             {
-                BTE("%s:%d p_bt->dr_type_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
-                BTE("data queue len %d\n", skb_queue_len(&(p_bt->dr_data_skb_queue)));
-                BTE("evt queue len %d\n", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
-                BTE("type queue len %d\n", skb_queue_len(&(p_bt->dr_type_skb_queue)));
+                //BTE("%s:%d p_bt->dr_type_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
+                //BTE("data queue len %d\n", skb_queue_len(&(p_bt->dr_data_skb_queue)));
+                //BTE("evt queue len %d\n", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
+                //BTE("type queue len %d\n", skb_queue_len(&(p_bt->dr_type_skb_queue)));
                 if (skb)
                 {
                     kfree_skb(skb);
-                    skb = NULL;
                 }
-                return -EFAULT;
+                return 0;
             }
             BTD("tp(%#x,%#x,%#x,%#x)\n", bt_type[0],bt_type[1],bt_type[2],bt_type[3]);
             if (bt_type[0] != 0x4 && bt_type[0] != 0x2)
@@ -3433,7 +3798,6 @@ static ssize_t amlbt_read(struct file *file_p,
                 if (skb)
                 {
                     kfree_skb(skb);
-                    skb = NULL;
                 }
                 return -EFAULT;
             }
@@ -3463,21 +3827,32 @@ static ssize_t amlbt_read(struct file *file_p,
                     memcpy(hci_read_buf, skb->data, 4);
                     read_len = hci_read_buf[2];
                     read_len -= 1;
+                    if (read_len > (skb->len - 4))
+                    {
+                        BTE("Invalid packet length: header_len=%d, skb_len=%d\n",
+                            read_len, skb->len);
+                        BTE("E:%#x|%#x|%#x|%#x\n", hci_read_buf[0], hci_read_buf[1],
+                            hci_read_buf[2], hci_read_buf[3]);
+                        kfree_skb(skb);
+                        return -EINVAL;
+                    }
+                    BTP("E:%#x|%#x|%#x|%#x\n", hci_read_buf[0], hci_read_buf[1],
+                           hci_read_buf[2], hci_read_buf[3]);
                     read_len = ((read_len + 3) & 0xFFFFFFFC);
-                    memcpy(&hci_read_buf[4], &skb->data[4], read_len);
+                    if (read_len < HCI_MAX_FRAME_SIZE && read_len != 0)
+                        memcpy(&hci_read_buf[4], &skb->data[4], read_len);
                 }
                 else
                 {
-                    BTE("%s:%d p_bt->dr_evt_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
-                    BTE("data queue len ", skb_queue_len(&(p_bt->dr_data_skb_queue)));
-                    BTE("evt queue len ", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
-                    BTE("type queue len ", skb_queue_len(&(p_bt->dr_type_skb_queue)));
+                    //BTE("%s:%d p_bt->dr_evt_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
+                    //BTE("data queue len ", skb_queue_len(&(p_bt->dr_data_skb_queue)));
+                    //BTE("evt queue len ", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
+                    //BTE("type queue len ", skb_queue_len(&(p_bt->dr_type_skb_queue)));
                     if (skb)
                     {
                         kfree_skb(skb);
-                        skb = NULL;
                     }
-                    return -EFAULT;
+                    return 0;
                 }
                 if (copy_to_user(buf_p, &hci_read_buf[1], length))
                 {
@@ -3485,14 +3860,13 @@ static ssize_t amlbt_read(struct file *file_p,
                     if (skb)
                     {
                         kfree_skb(skb);
-                        skb = NULL;
                     }
                     return -EFAULT;
                 }
                 BTD("E:%#x|%#x|%#x|%#x\n", hci_read_buf[0], hci_read_buf[1],
                        hci_read_buf[2], hci_read_buf[3]);
             }
-            else if (bt_type[0] == HCI_ACLDATA_PKT)
+            else if (bt_type[0] == HCI_ACLDATA_PKT || bt_type[0] == HCI_ISO_PKT)
             {
                 length = ACL_HEAD_SIZE;
                 spin_lock(&(p_bt->dr_data_skb_queue_lock));
@@ -3504,21 +3878,28 @@ static ssize_t amlbt_read(struct file *file_p,
                     BTP("skb %p len %d", skb, skb->len);
                     memcpy(hci_read_buf, skb->data, 8);
                     read_len = ((hci_read_buf[7] << 8) | (hci_read_buf[6]));
+                    if (read_len > (skb->len - 8))
+                    {
+                        BTE("Invalid packet: declared len %u > actual len %u\n",
+                            read_len, skb->len - 8);
+                        kfree_skb(skb);
+                        return -EINVAL;
+                    }
                     read_len = ((read_len + 3) & 0xFFFFFFFC);
-                    memcpy(&hci_read_buf[8], &skb->data[8], read_len);
+                    if (read_len < HCI_MAX_FRAME_SIZE)
+                        memcpy(&hci_read_buf[8], &skb->data[8], read_len);
                 }
                 else
                 {
-                    BTE("%s:%d p_bt->dr_data_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
-                    BTE("data queue len ", skb_queue_len(&(p_bt->dr_data_skb_queue)));
-                    BTE("evt queue len ", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
-                    BTE("type queue len ", skb_queue_len(&(p_bt->dr_type_skb_queue)));
+                    //BTE("%s:%d p_bt->dr_data_skb_queue NULL skb %p!\n", __func__, __LINE__, skb);
+                    //BTE("data queue len ", skb_queue_len(&(p_bt->dr_data_skb_queue)));
+                    //BTE("evt queue len ", skb_queue_len(&(p_bt->dr_evt_skb_queue)));
+                    //BTE("type queue len ", skb_queue_len(&(p_bt->dr_type_skb_queue)));
                     if (skb)
                     {
                         kfree_skb(skb);
-                        skb = NULL;
                     }
-                    return -EFAULT;
+                    return 0;
                 }
                 BTD("D:%#x|%#x|%#x|%#x\n", hci_read_buf[0], hci_read_buf[1],
                        hci_read_buf[2], hci_read_buf[3]);
@@ -3528,7 +3909,6 @@ static ssize_t amlbt_read(struct file *file_p,
                     if (skb)
                     {
                         kfree_skb(skb);
-                        skb = NULL;
                     }
                     return -EFAULT;
                 }
@@ -3584,12 +3964,18 @@ static ssize_t amlbt_read(struct file *file_p,
                     mutex_unlock(&p_bt->bt_credit_mutex);
                 }
             }
-            else if (bt_type[0] == HCI_ACLDATA_PKT)
+            else if (bt_type[0] == HCI_ACLDATA_PKT || bt_type[0] == HCI_ISO_PKT)
             {
                 BTA("D:%#x|%#x|%#x|%#x|%#x|%#x|%#x|%#x\n", hci_read_buf[4], hci_read_buf[5],
                        hci_read_buf[6], hci_read_buf[7], hci_read_buf[8],
                        hci_read_buf[9], hci_read_buf[10], hci_read_buf[11]);
                 length = ((hci_read_buf[7] << 8) | (hci_read_buf[6]));
+                if (length > HCI_MAX_FRAME_SIZE)
+                {
+                    BTE("%s: Invalid length %u > max %u\n",
+                        __func__, length, HCI_MAX_FRAME_SIZE);
+                    return -EINVAL;
+                }
                 if (copy_to_user(buf_p, &hci_read_buf[8], length))
                 {
                     BTE("%s, copy_to_user error \n", __func__);
@@ -3605,7 +3991,6 @@ static ssize_t amlbt_read(struct file *file_p,
     if (skb)
     {
         kfree_skb(skb);
-        skb = NULL;
     }
     return length;
 }
@@ -3658,7 +4043,6 @@ static unsigned int amlbt_poll(struct file *file, poll_table *wait)
 
     if (!p_bt->firmware_start)
     {
-        mask |= POLLIN | POLLRDNORM;
         goto exit;
     }
 

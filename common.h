@@ -289,6 +289,7 @@ enum usb_udev_state {
 #define HCI_ACLDATA_PKT       0x02
 #define HCI_SCODATA_PKT       0x03
 #define HCI_EVENT_PKT         0x04
+#define HCI_ISO_PKT           0x05
 #define HCI_15P4_PKT          0x10
 
 #define HCI_NO_TYPE           0xfe
@@ -390,6 +391,37 @@ typedef void (*wrs_sdio_inf)(unsigned char* buf, unsigned char* addr, unsigned i
 #define REMOTE_WAKEUP           2 //infrared
 #define BT_WAKEUP               4 //bt powerkey
 #define REMOTE_CUS_WAKEUP       9 //bt netflixkey
+
+// SDIO PID/VID
+#define W2s_PRODUCT_AMLOGIC     0x8888
+#define W2s_VENDOR_AMLOGIC      0x8888
+#define W2s_C_PRODUCT_AMLOGIC   0x8881
+#define W2s_C_VENDOR_AMLOGIC    0x8881
+
+//sdio manufacturer code, usually vendor ID, 'a'=0x61, 'm'=0x6d
+#define W2_VENDOR_AMLOGIC_EFUSE ('a'|('m'<<8))
+//sdio manufacturer info, usually product ID
+#define W2_PRODUCT_AMLOGIC_EFUSE (0x9007)
+
+#define W2s_VENDOR_AMLOGIC_EFUSE 0x1B8E
+#define W2s_A_PRODUCT_AMLOGIC_EFUSE 0x0600
+#define W2s_B_PRODUCT_AMLOGIC_EFUSE 0x0640
+#define W2s_C_PRODUCT_AMLOGIC_EFUSE 0x0680
+
+// USB PID/VID
+#define W2u_VENDOR_AMLOGIC  0x414D
+#define W2u_PRODUCT_AMLOGIC  0x4c55
+
+#define W2u_VENDOR_AMLOGIC_EFUSE 0x1B8E
+#define W2u_A_PRODUCT_AMLOGIC_EFUSE 0x0601
+#define W2u_B_PRODUCT_AMLOGIC_EFUSE 0x0641
+#define W2u_C_PRODUCT_AMLOGIC_EFUSE 0x0681
+
+// PCIE PID/VID
+#define W2p_VENDOR_AMLOGIC_EFUSE 0x1F35
+#define W2p_A_PRODUCT_AMLOGIC_EFUSE 0x0602
+#define W2p_B_PRODUCT_AMLOGIC_EFUSE 0x0642
+#define W2p_C_PRODUCT_AMLOGIC_EFUSE 0x0682
 
 #endif
 

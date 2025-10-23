@@ -20,9 +20,11 @@ typedef struct
     struct completion comp;
     const unsigned char *iccm_buf;
     const unsigned char *dccm_buf;
+    const unsigned char *rom_buf;
     unsigned int antenna;
     unsigned int fw_mode;
     unsigned int bt_sink;
+    unsigned int pta_enable;
     unsigned int pin_mux;
     unsigned int br_digit_gain;
     unsigned int edr_digit_gain;
@@ -32,6 +34,8 @@ typedef struct
     unsigned int system;
     unsigned int isolation;
     unsigned int rd_state; //read state
+    unsigned int project;
+    unsigned int manf_cnt;
 
     //rx fifo
     gdsl_fifo_t *fw_type_fifo;
@@ -53,7 +57,8 @@ typedef struct
     gdsl_fifo_t *tx_cmd_fifo;
     gdsl_tx_q_t tx_q[8]; //USB_TX_Q_NUM
     //rc manfdata
-    unsigned char rc_manfdata[6*8];
+    unsigned char new_manfdata[16][16];
+    unsigned char old_manfdata[16][16];
     unsigned int manfdata_len;
     //mac addr
     unsigned char mac_addr[6];
@@ -62,6 +67,7 @@ typedef struct
     unsigned char *usb_rx_buf;
     unsigned int usb_rx_len;
     unsigned int credit;
+    struct workqueue_struct *write_work_wq;
     struct work_struct write_work;
     unsigned char usb_irq_task_quit;
     wait_queue_head_t rd_wait_queue;
@@ -74,14 +80,16 @@ typedef struct
     unsigned int input_key;
     struct input_dev *amlbt_input_dev;
     struct device_link *link;
+    struct workqueue_struct *resume_wq;
+    struct work_struct resume_work;
     //ktimer
     struct hrtimer poll_timer;
     ktime_t ktime;
     u64 wait_start;
     //irq
     int irq;
-    struct work_struct rx_work;
     struct workqueue_struct *rx_work_wq;
+    struct work_struct rx_work;
 } w2_usb_bt_new_t;
 
 int amlbt_w2u_new_init(void);

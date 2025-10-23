@@ -310,5 +310,4 @@ void *skb_put_data(struct sk_buff *skb, const void *data, unsigned int len)
 
 #endif
 
-
 #endif

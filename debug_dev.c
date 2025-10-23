@@ -89,6 +89,8 @@ typedef struct
     unsigned int cmd_index;
     unsigned char dbg_evt_inf[320];
     unsigned int evt_index;
+    unsigned long irq_use_cnt;
+    unsigned long irq_unuse_cnt;
 } debug_cmd_t;
 
 typedef struct
@@ -449,6 +451,23 @@ void amlbt_show_debug(void)
     }
     printk(KERN_CONT "]\n");
     BTI("evt_index %d \n", (debug_dev._cmd.evt_index-1));
+    BTI("amlbt irq_use_cnt %lu irq_unuse_cnt %lu", debug_dev._cmd.irq_use_cnt, debug_dev._cmd.irq_unuse_cnt);
+}
+
+void amlbt_irq_use_debug(void)
+{
+    debug_dev._cmd.irq_use_cnt++;
+}
+
+void amlbt_irq_unuse_debug(void)
+{
+    debug_dev._cmd.irq_unuse_cnt++;
+}
+
+void amlbt_init_cmd_debug(void)
+{
+    BTI("%s \n", __func__);
+    memset(&debug_dev._cmd, 0, sizeof(debug_dev._cmd));
 }
 
 static long amlbt_debug_ioctl(struct file* filp, unsigned int cmd, unsigned long arg)
@@ -533,7 +552,7 @@ static long amlbt_debug_ioctl(struct file* filp, unsigned int cmd, unsigned long
             if (FAMILY_TYPE_IS_W2(amlbt_if_type))
             {
                 memcpy(d_bt->_cmd.ver_inf, AML_W2U_VERSION, strlen(AML_W2U_VERSION));
-                memcpy(d_bt->_cmd.manf_inf, d_bt->w2_dev->rc_manfdata, d_bt->w2_dev->manfdata_len);
+                memcpy(d_bt->_cmd.manf_inf, d_bt->w2_dev->old_manfdata, d_bt->w2_dev->manfdata_len);
                 d_bt->_cmd.manf_len = d_bt->w2_dev->manfdata_len;
             }
 
@@ -781,7 +800,7 @@ int amlbt_debug_dev_init(ws_inf p_ws_func, rs_inf p_rs_func, ww_inf p_ww_func, r
             else
             {
                 BTE("%s: bt_dev is NULL\n", __func__);
-                res = -ENOMEM;
+                return -ENOMEM;
             }
         }
     }

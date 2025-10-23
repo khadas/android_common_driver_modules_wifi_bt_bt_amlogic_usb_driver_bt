@@ -201,7 +201,7 @@ static ssize_t rc_list_write(struct device *dev, struct device_attribute *attr, 
 
         if (strlen(mac_token) == 0)
         {
-            BTE("NULL str\n");
+            BTW("NULL str\n");
             continue;
         }
 

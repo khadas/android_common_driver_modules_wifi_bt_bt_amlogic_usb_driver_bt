@@ -21,6 +21,7 @@ typedef struct
     int irq;
     unsigned int irq_handle;
     struct work_struct wake_work;
+    struct workqueue_struct *wake_work_wq;
     struct input_dev *input_dev;
     struct device_link *link;
     struct workqueue_struct *resume_wq;
@@ -28,6 +29,7 @@ typedef struct
     unsigned int antenna;
     unsigned int fw_mode;
     unsigned int bt_sink;
+    unsigned int pta_enable;
     unsigned int pin_mux;
     unsigned int br_digit_gain;
     unsigned int edr_digit_gain;

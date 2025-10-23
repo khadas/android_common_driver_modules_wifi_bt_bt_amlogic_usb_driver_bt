@@ -9,7 +9,7 @@
 #ifndef __DEBUG_DEV_H__
 #define __DEBUG_DEV_H__
 
-#define AML_BT_CHAR_DEBUG_DEVICE "aml_debug"
+#define AML_BT_CHAR_DEBUG_DEVICE "aml_bt_debug"
 #define AML_BT_CHAR_RECYDBG_NAME "aml_recy_dbg"
 
 #define cmd_len 12
@@ -22,6 +22,9 @@ void amlbt_debug_get_cmd(unsigned int w, unsigned int r, unsigned char *data);
 void amlbt_debug_get_manfdata(unsigned char *data, unsigned int len);
 int amlbt_debug_filter_event(unsigned char *evt_buf);
 void amlbt_show_debug(void);
+void amlbt_init_cmd_debug(void);
+void amlbt_irq_unuse_debug(void);
+void amlbt_irq_use_debug(void);
 
 #endif
 
