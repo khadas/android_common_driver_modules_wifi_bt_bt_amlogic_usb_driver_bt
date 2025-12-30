@@ -134,6 +134,7 @@ Command FIFO, start:0x00518000, end:0x00519000, length:4096 bytes
 #define SRAM_FD_INIT_FLAG       (1 << 1)
 #define FIFO_FW_MANFDATA_ADDR   0x514970 //addr 0x514970 usb bulk 16 bit alignment,mandata len 256bit
 #define FIFO_FW_MAC_ADDR        0x514a70 //addr 0x514a70 usb bulk 16 bit alignment, mac len 6bit
+#define FIFO_FW_RPA_LIST_ADDR   0x514a80 //rpa list addr 0x514a80 usb bulk 16 bit alignment, rpa list len 336bit
 
 enum bt_polling_interval {
     POLLING_LEVEL_1 = 1000000,
@@ -533,7 +534,7 @@ static int amlbt_check_usb(void)
 
     if (bus_state_detect.bus_err || bus_state_detect.bus_reset_ongoing || bus_state_detect.is_recy_ongoing || (enum usb_udev_state)g_udev->state != USB_CONFIGURED)
     {
-        if (!(p_bt->dr_state & BT_DRV_STATE_WAIT_RECOVERY))
+        if (!(p_bt->dr_state & BT_DRV_STATE_WAIT_RECOVERY) && p_bt->firmware_start)
         {
             p_bt->wait_start = sched_clock();
             amlbt_drv_state_set(BT_DRV_STATE_WAIT_RECOVERY);
@@ -1081,7 +1082,7 @@ wake_retry:
             }
         } while (ret);
         amlbt_clear_rclist_from_firmware();
-        queue_work(p_bt->write_work_wq, &p_bt->write_work);
+        amlbt_intf_queue_work(p_bt->write_work_wq, &p_bt->write_work);
     }
 
     return ret;
@@ -1115,51 +1116,138 @@ static int amlbt_suspend_fw(w2_usb_bt_new_t *p_bt)
     return ret;
 }
 
-static int amlbt_write_manfdata_to_firmware(w2_usb_bt_new_t *p_bt)
+static int amlbt_check_rpa_exist(char *data)
+{
+    unsigned int i = 0;
+    w2_usb_bt_new_t *p_bt = &amlbt_dev;
+
+    for (i = 0; i < MAX_MAC_LIST; i++)
+    {
+        if (p_bt->rpa_list[i].used && !memcmp(data, p_bt->rpa_list[i].info, RESOLVING_LIST_LEN))
+        {
+            BTE("%s rpa list exist!!\n", __func__);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int amlbt_add_rpa_list(char *data)
+{
+    unsigned int i = 0;
+    unsigned int ret = 0;
+    w2_usb_bt_new_t *p_bt = &amlbt_dev;
+
+    ret = amlbt_check_rpa_exist(data);
+    if (!ret)
+    {
+        for (i = 0; i < MAX_MAC_LIST; i++)
+        {
+            if (!p_bt->rpa_list[i].used)
+            {
+                p_bt->rpa_list[i].used = 1;
+                memcpy(p_bt->rpa_list[i].info, data, RESOLVING_LIST_LEN);
+                BTI("rpa info:[%#x,%#x,%#x,%#x,%#x,%#x]\n", p_bt->rpa_list[i].info[0], p_bt->rpa_list[i].info[1], p_bt->rpa_list[i].info[2],
+                    p_bt->rpa_list[i].info[3], p_bt->rpa_list[i].info[4], p_bt->rpa_list[i].info[5]);
+                return 1;
+            }
+        }
+        BTE("%s rpa list full!!\n", __func__);
+    }
+
+    return 0;
+}
+
+static int amlbt_write_rpalist_to_firmware(w2_usb_bt_new_t *p_bt)
 {
     int ret = 0;
+    unsigned int i = 0;
+    unsigned char list[RESOLVING_LIST_LEN*MAX_MAC_LIST+4] = {0};
+    unsigned int cnt = 0;
+
+    for (i = 0; i < MAX_MAC_LIST; i++)
+    {
+        if (p_bt->rpa_list[i].used)
+        {
+            memcpy(&list[i*RESOLVING_LIST_LEN+1], p_bt->rpa_list[0].info, RESOLVING_LIST_LEN);
+            BTI("rpa list:[%#x,%#x,%#x,%#x,%#x,%#x]\n", list[i*RESOLVING_LIST_LEN], list[i*RESOLVING_LIST_LEN+1], list[i*RESOLVING_LIST_LEN+2],
+                list[i*RESOLVING_LIST_LEN+3], list[i*RESOLVING_LIST_LEN+4], list[i*RESOLVING_LIST_LEN+5]);
+                cnt++;
+        }
+    }
+    list[0] = cnt;
+    if (cnt)
+    {
+        ret = amlbt_write_sram(list, (unsigned char *)FIFO_FW_RPA_LIST_ADDR, cnt*RESOLVING_LIST_LEN+1, USB_EP2);
+    }
+    else
+    {
+        BTF("%s cnt %d no list peer", __func__, cnt);
+    }
+    return ret;
+}
+
+static int amlbt_select_manfdata(w2_usb_bt_new_t *p_bt, unsigned char (*target)[16], unsigned char *data)
+{
     int i = 0;
     unsigned int total_len = 0;
-    unsigned char total_manf_data[RC_MANFDATA_LEN] = {0};
     unsigned char p_manfdata[16][16] = {0};
     size_t max_groups = 16;
     unsigned char len = 0;
     char line[128] = {0};
     char tmp[8];
     size_t pos = 0;
-    int b = 0;
+    unsigned int b = 0;
+
+    memcpy(p_manfdata, target, sizeof(p_manfdata));
+    for (i = 0; i < max_groups; i++)
+    {
+        if (BIT(i) & p_bt->manf_cnt)
+        {
+            len = p_manfdata[i][0] + 1;
+
+            if (len == 0 || len > 16) {
+                BTE("Invalid TLV length %u at group %d", len, i);
+                continue;
+            }
+
+            if ((total_len + len) > RC_MANFDATA_LEN) {
+                BTE("Buffer overflow at group %d! total_len=%u, len=%u",
+                    i, total_len, len);
+                break;
+            }
+
+            memcpy(&data[total_len], p_manfdata[i], len);
+            total_len += len;
+
+            memset(line, 0, sizeof(line));
+            pos = 0;
+            for (b = 0; b < len; b++) {
+                snprintf(tmp, sizeof(tmp), "%02X ", p_manfdata[i][b]);
+                pos += snprintf(line + pos, sizeof(line) - pos, "%s", tmp);
+            }
+            BTI("Group %d (len=%u): %s", i, len, line);
+        }
+    }
+
+    return total_len;
+}
+
+static int amlbt_write_manfdata_to_firmware(w2_usb_bt_new_t *p_bt)
+{
+    int ret = 0;
+    int i = 0;
+    unsigned int total_len = 0;
+    unsigned char total_manf_data[RC_MANFDATA_LEN] = {0};
 
     if (p_bt->project & BIT(0))
-        memcpy(p_manfdata, p_bt->old_manfdata, sizeof(p_manfdata));
+    {
+        total_len = amlbt_select_manfdata(p_bt, p_bt->old_manfdata, total_manf_data);
+    }
     else
-        memcpy(p_manfdata, p_bt->new_manfdata, sizeof(p_manfdata));
-
-    BTI("Start writing %d groups (TLV) to firmware", p_bt->manfdata_len);
-
-    for (i = 0; i < p_bt->manfdata_len && i < max_groups; i++) {
-        len = p_manfdata[i][0] + 1;
-
-        if (len == 0 || len > 16) {
-            BTE("Invalid TLV length %u at group %d", len, i);
-            continue;
-        }
-
-        if ((total_len + len) > RC_MANFDATA_LEN) {
-            BTE("Buffer overflow at group %d! total_len=%u, len=%u",
-                i, total_len, len);
-            break;
-        }
-
-        memcpy(&total_manf_data[total_len], p_manfdata[i], len);
-        total_len += len;
-
-        memset(line, 0, sizeof(line));
-        pos = 0;
-        for (b = 0; b < len; b++) {
-            snprintf(tmp, sizeof(tmp), "%02X ", p_manfdata[i][b]);
-            pos += snprintf(line + pos, sizeof(line) - pos, "%s", tmp);
-        }
-        BTI("Group %d (len=%u): %s", i, len, line);
+    {
+        total_len = amlbt_select_manfdata(p_bt, p_bt->new_manfdata, total_manf_data);
     }
 
     BTI("Total %u bytes TLV data to write", total_len);
@@ -1176,9 +1264,6 @@ static int amlbt_write_manfdata_to_firmware(w2_usb_bt_new_t *p_bt)
     BTI("Write TLV manfdata done, total_len=%u, ret=%d", total_len, ret);
     return ret;
 }
-
-
-
 
 static int amlbt_write_macaddr_to_firmware(w2_usb_bt_new_t *p_bt)
 {
@@ -1223,6 +1308,12 @@ static int amlbt_recy_shutdown_download(void)
     }
     //set rc list
     ret = amlbt_write_rclist_to_firmware();
+    if (ret != 0)
+    {
+        goto err_buf;
+    }
+    //set rpa list
+    ret = amlbt_write_rpalist_to_firmware(p_bt);
     if (ret != 0)
     {
         goto err_buf;
@@ -1462,6 +1553,8 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
     p_bt->shutdown_value = 0;
     p_bt->wait_start = 0;
     p_bt->usb_irq_task_quit = 0;
+    p_bt->loop_cnt = 2;
+    p_bt->irq = -1;
     amlbt_init_cmd_debug();
 
     //rx dr type skb init
@@ -1497,6 +1590,34 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
     mutex_init(&p_bt->bt_debug_mutex);
     init_completion(&p_bt->comp);
     init_waitqueue_head(&p_bt->rd_wait_queue);
+
+    if (g_bt_shutdown_func == NULL)
+    {
+        g_bt_shutdown_func = amlbt_shutdown_func;
+    }
+    INIT_WORK(&p_bt->write_work, amlbt_tx_dequeue_func);
+    INIT_WORK(&p_bt->rx_work, amlbt_usb_fw_rx_work);
+    INIT_WORK(&p_bt->resume_work, amlbt_w2u_resume_work);
+    hrtimer_init(&p_bt->poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+    p_bt->poll_timer.function = amlbt_hrtime;
+    p_bt->write_work_wq = create_singlethread_workqueue("write_work_wq");
+    if (p_bt->write_work_wq == NULL)
+    {
+        BTE("%s:%d write_work_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
+    p_bt->rx_work_wq = create_singlethread_workqueue("rx_work_wq");
+    if (p_bt->rx_work_wq == NULL)
+    {
+        BTE("%s:%d rx_work_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
+    p_bt->resume_wq = create_singlethread_workqueue("resume_wq");
+    if (p_bt->resume_wq == NULL)
+    {
+        BTE("%s:%d resume_wq create Failed\n", __func__, __LINE__);
+        goto error;
+    }
 
     amlbt_read_word(DRIVER_FW_STATUS, USB_EP2, &st_reg);
     st_reg |= SRAM_FD_INIT_FLAG;
@@ -1565,33 +1686,6 @@ static int amlbt_res_init(w2_usb_bt_new_t *p_bt)
 
     st_reg &= ~(SRAM_FD_INIT_FLAG);
     amlbt_write_word(DRIVER_FW_STATUS, st_reg, USB_EP2);
-    if (g_bt_shutdown_func == NULL)
-    {
-        g_bt_shutdown_func = amlbt_shutdown_func;
-    }
-    INIT_WORK(&p_bt->write_work, amlbt_tx_dequeue_func);
-    INIT_WORK(&p_bt->rx_work, amlbt_usb_fw_rx_work);
-    INIT_WORK(&p_bt->resume_work, amlbt_w2u_resume_work);
-    hrtimer_init(&p_bt->poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-    p_bt->poll_timer.function = amlbt_hrtime;
-    p_bt->write_work_wq = create_singlethread_workqueue("write_work_wq");
-    if (p_bt->write_work_wq == NULL)
-    {
-        BTE("%s:%d write_work_wq create Failed\n", __func__, __LINE__);
-        goto error;
-    }
-    p_bt->rx_work_wq = create_singlethread_workqueue("rx_work_wq");
-    if (p_bt->rx_work_wq == NULL)
-    {
-        BTE("%s:%d rx_work_wq create Failed\n", __func__, __LINE__);
-        goto error;
-    }
-    p_bt->resume_wq = create_singlethread_workqueue("resume_wq");
-    if (p_bt->resume_wq == NULL)
-    {
-        BTE("%s:%d resume_wq create Failed\n", __func__, __LINE__);
-        goto error;
-    }
     return 0;
 error:
     amlbt_res_deinit(p_bt);
@@ -1644,7 +1738,7 @@ static void amlbt_w2u_resume_work(struct work_struct *work)
         BTE("%s:%d resume fw failed! \n", __func__, __LINE__);
     }
     amlbt_drv_state_clr(BT_DRV_STATE_RESUME);
-    queue_work(p_bt->write_work_wq, &p_bt->write_work);
+    amlbt_intf_queue_work(p_bt->write_work_wq, &p_bt->write_work);
 }
 
 static int amlbt_create_device(w2_usb_bt_new_t *p_bt)
@@ -1800,7 +1894,7 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
     if (p_bt->dr_state == 0)
     {
-        queue_work(p_bt->rx_work_wq, &p_bt->rx_work);
+        amlbt_intf_queue_work(p_bt->rx_work_wq, &p_bt->rx_work);
         amlbt_irq_use_debug();
     }
     else
@@ -1968,7 +2062,7 @@ static int amlbt_resume(struct platform_device *dev)
         if ((atomic_read(&g_wifi_pm.bus_suspend_cnt) != 0))
         {
             BTW("%s failed, start resume work!\n", __func__);
-            queue_work(p_bt->resume_wq, &p_bt->resume_work);
+            amlbt_intf_queue_work(p_bt->resume_wq, &p_bt->resume_work);
         }
         else
         {
@@ -2314,6 +2408,11 @@ static int amlbt_load_conf(w2_usb_bt_new_t *p_bt)
         {
             BTI("Parsed PattData: %d\n", p_bt->manfdata_len);
         }
+        else if (parse_int_value(line_start, "BtLoop", &p_bt->loop_cnt))
+        {
+            BTI("Parsed BtLoop: %d\n", p_bt->loop_cnt);
+        }
+
         // Move to the next line
         pos = (line_end - data) + 1;
     }
@@ -2520,6 +2619,7 @@ static int amlbt_open(struct inode *inode, struct file *file)
 #endif
         return nonseekable_open(inode, file);
     err_buf:
+        amlbt_unregister_interrupt_gpio(&amlbt_dev);
         amlbt_res_deinit(&amlbt_dev);
     err_exit:
         return nonseekable_open(inode, file);
@@ -2972,7 +3072,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
                 type_buff[i], type_buff[i+1], type_buff[i+2], type_buff[i+3]);
             BTE("fw_type_fifo->w:%#x fw_type_fifo->r:%#x", p_bt->fw_type_fifo->w, p_bt->fw_type_fifo->r);
             BTE("fw_evt_fifo->w:%#x fw_evt_fifo->r:%#x", p_bt->fw_evt_fifo->w, p_bt->fw_evt_fifo->r);
-            BTE("fw_data_index_fifo->w:%#x fw_data_index_fifo->r:%#x", p_bt->fw_data_fifo->w, p_bt->fw_data_fifo->r);
+            BTE("fw_data_fifo->w:%#x fw_data_fifo->r:%#x", p_bt->fw_data_fifo->w, p_bt->fw_data_fifo->r);
             return -1;
         }
     }
@@ -3125,7 +3225,7 @@ exit:
     return ret;
 }
 
-static void amlbt_usb_fw_rx_work(struct work_struct *work)
+static void amlbt_get_poll_total_data(void)
 {
     w2_usb_bt_new_t *p_bt = &amlbt_dev;
     //process data
@@ -3176,6 +3276,17 @@ static void amlbt_usb_fw_rx_work(struct work_struct *work)
     else if (ret == BT_DRV_SUSPEND || ret == BT_DRV_RESUME || ret == BT_DRV_WAIT_RECOVERY)
     {
         BTA("%s:%d BT_DRV_SUSPEND or BT_DRV_RESUME!\n", __func__, __LINE__);
+    }
+}
+
+static void amlbt_usb_fw_rx_work(struct work_struct *work)
+{
+    int cnt = 0;
+    w2_usb_bt_new_t *p_bt = &amlbt_dev;
+
+    while ((cnt++ < p_bt->loop_cnt))
+    {
+        amlbt_get_poll_total_data();
     }
 }
 
@@ -3528,6 +3639,11 @@ static void amlbt_tx_dequeue_func(struct work_struct *work)
             //memcpy(data_buf, &skb->data[1], skb->len-1);
             if (*p == HCI_COMMAND_PKT)
             {
+                //Record remote control RPA information for shutdown wake-up
+                if (p[1] == (HCI_RESOLVING_LIST_CMD & 0xff) && p[2] == ((HCI_RESOLVING_LIST_CMD >> 8) & 0xff))
+                {
+                    amlbt_add_rpa_list(&p[4]);
+                }
                 ret = amlbt_send_hci_cmd(p_bt, skb->data, skb->len);
                 if (ret != 0)
                 {
@@ -3686,10 +3802,10 @@ static ssize_t amlbt_write(struct file *file_p,
         }
         if (hci_buf[0] == 0x05 && hci_buf[1] == 0x14)    // read rssi
         {
-            BTI("rs %d\n", p_bt->credit);
-            BTE("fw_type_fifo->w:%#x fw_type_fifo->r:%#x", p_bt->fw_type_fifo->w, p_bt->fw_type_fifo->r);
-            BTE("fw_evt_fifo->w:%#x fw_evt_fifo->r:%#x", p_bt->fw_evt_fifo->w, p_bt->fw_evt_fifo->r);
-            BTE("fw_data_index_fifo->w:%#x fw_data_index_fifo->r:%#x", p_bt->fw_data_fifo->w, p_bt->fw_data_fifo->r);
+            BTW("rs %d\n", p_bt->credit);
+            BTW("fw_type_fifo->w:%#x fw_type_fifo->r:%#x", p_bt->fw_type_fifo->w, p_bt->fw_type_fifo->r);
+            BTW("fw_evt_fifo->w:%#x fw_evt_fifo->r:%#x", p_bt->fw_evt_fifo->w, p_bt->fw_evt_fifo->r);
+            BTW("fw_data_fifo->w:%#x fw_data_fifo->r:%#x", p_bt->fw_data_fifo->w, p_bt->fw_data_fifo->r);
         }
         if (hci_buf[0] == 0x1a && hci_buf[1] == 0xfc)
         {
@@ -3715,7 +3831,7 @@ static ssize_t amlbt_write(struct file *file_p,
     if (p_bt->dr_state == 0)
     {
         //amlbt_drv_state_set(BT_DRV_STATE_SENDING);
-        queue_work(p_bt->write_work_wq, &p_bt->write_work);
+        amlbt_intf_queue_work(p_bt->write_work_wq, &p_bt->write_work);
     }
 
     return count;

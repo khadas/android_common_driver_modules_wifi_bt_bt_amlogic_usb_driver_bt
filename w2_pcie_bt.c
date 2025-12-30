@@ -43,6 +43,7 @@
 #include <linux/of_gpio.h>
 #include <linux/version.h>
 #include <linux/pci.h>
+#include <linux/kobject.h>
 
 #include "common.h"
 #include "amlbt.h"
@@ -163,6 +164,8 @@ extern unsigned char g_pci_driver_insmoded;
 extern unsigned int get_resume_method(void);
 #endif
 extern unsigned int g_aml_device_id;
+extern int aml_register_recovery_event(struct notifier_block *nb);
+extern int aml_unregister_recovery_event(struct notifier_block *nb);
 
 //extern unsigned char aml_wifi_detect_bt_status __attribute__((weak));
 
@@ -189,6 +192,8 @@ static void amlbt_w2p_resume_work(struct work_struct *work);
 
 static uint32_t aml_pci_read_for_bt_safe(int base, u32 offset);
 static void aml_pci_write_for_bt_safe(u32 val, int base, u32 offset);
+static int bt_event_handler(struct notifier_block *nb, unsigned long event, void *data);
+static void amlbt_trigger_uevent(int state);
 
 
 static uint32_t aml_pci_read_for_bt_safe(int base, u32 offset)
@@ -249,7 +254,7 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
     if (p_pcie->irq_handle)
     {
         BTI("irq\n");
-        queue_work(p_pcie->wake_work_wq, &p_pcie->wake_work);
+        amlbt_intf_queue_work(p_pcie->wake_work_wq, &p_pcie->wake_work);
     }
     return IRQ_HANDLED;
 }
@@ -396,6 +401,56 @@ static const struct file_operations amlbt_sdio_fops =
     .fasync     = NULL
 };
 
+static struct notifier_block bt_nb =
+{
+    .notifier_call = bt_event_handler,
+};
+
+static int bt_event_handler(struct notifier_block *nb, unsigned long event, void *data)
+{
+    w2_pcie_bt_t *p_pcie = &pcie_bt;
+    //unsigned char bt_hw_error[5] = {0x04, 0x10, 0x01, 0x00, 0x00};
+
+    BTI("Consumer received BT event: %lu, [%#x,%#x]\n", event, p_pcie->firmware_start);
+    if (p_pcie->firmware_start)
+    {
+        reinit_completion(&p_pcie->notify_comp);
+        p_pcie->notify_trig = 1;
+        amlbt_trigger_uevent(1);
+        complete(&p_pcie->notify_comp);
+    }
+    else
+    {
+        BTI("%s host crash close finish!\n", __func__);
+    }
+    return NOTIFY_OK;
+}
+
+static void amlbt_trigger_uevent(int state)
+{
+    char *envp[2];
+    int ret;
+    w2_pcie_bt_t *p_pcie = &pcie_bt;
+
+    envp[0] = kzalloc(32, GFP_KERNEL);
+    envp[1] = NULL;
+
+    if (!envp[0])
+    {
+        BTE("%s Failed to allocate memory for uevent envp\n", __func__);
+        return ;
+    }
+
+    snprintf(envp[0], 32, "MYDEVICE_STATE=%d", state);
+    BTI("Sending uevent: %s\n", envp[0]);
+
+    ret = kobject_uevent_env(&p_pcie->dev_device->kobj, KOBJ_CHANGE, envp);
+    if (ret < 0)
+    {
+        BTE("%s Failed to send uevent: %d\n", __func__, ret);
+    }
+    kfree(envp[0]);
+}
 
 static void amlbt_aon_addr_bit_set(unsigned int addr, unsigned int bit)
 {
@@ -657,7 +712,9 @@ static int amlbt_pcie_res_init(w2_pcie_bt_t *p_pcie)
 
     p_pcie->irq_handle = 0;
     p_pcie->shutdown_value = 0;
+    p_pcie->notify_trig = 0;
 
+    init_completion(&p_pcie->notify_comp);
     INIT_WORK(&p_pcie->resume_work, amlbt_w2p_resume_work);
     INIT_WORK(&p_pcie->wake_work, amlbt_wake_func);
     p_pcie->resume_wq = create_singlethread_workqueue("resume_wq");
@@ -941,14 +998,7 @@ static int amlbt_pcie_resume(struct platform_device *dev)
         BTI("g_wifi_pm.bus_suspend_cnt:%#x\n", g_wifi_pm.bus_suspend_cnt);
         if (atomic_read(&g_wifi_pm.bus_suspend_cnt) != 0)
         {
-            if (p_pcie->resume_wq == NULL)
-            {
-                BTE("%s create_resume_workqueue failed! \n", __func__);
-            }
-            else
-            {
-                queue_work(p_pcie->resume_wq, &p_pcie->resume_work);
-            }
+            amlbt_intf_queue_work(p_pcie->resume_wq, &p_pcie->resume_work);
         }
         else
         {
@@ -1204,7 +1254,14 @@ static int amlbt_pcie_fops_close(struct inode *inode, struct file *file)
     BTI("%s, version:%s \n", __func__, AML_W2P_VERSION);
 
     amlbt_show_fw_debug_info();
-
+    if (p_pcie->notify_trig)
+    {
+        if (!completion_done(&p_pcie->notify_comp))
+        {
+            BTI("Waiting for exception task to finish...\n");
+            wait_for_completion(&p_pcie->notify_comp);
+        }
+    }
     amlbt_pcie_res_deinit(p_pcie);
     amlbt_unregister_interrupt_gpio(&pcie_bt);
     if (!p_pcie->shutdown_value)
@@ -1271,6 +1328,7 @@ int amlbt_w2p_init(void)
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
     amlbt_bind_bus();
 #endif
+    aml_register_recovery_event(&bt_nb);
 
     return ret;
 }
@@ -1282,6 +1340,7 @@ void amlbt_w2p_exit(void)
 
     BTI("%s, log level:%d \n", __func__, g_dbg_level);
 
+    aml_unregister_recovery_event(&bt_nb);
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
     amlbt_unbind_bus();
 #endif

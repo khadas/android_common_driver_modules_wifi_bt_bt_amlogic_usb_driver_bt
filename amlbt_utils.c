@@ -125,7 +125,7 @@ static enum hrtimer_restart amlbt_utils_w2l_usb_timer_callback(struct hrtimer *t
 {
     w2l_usb_utils_bt_t *p_utils = &w2l_utils;
 
-    queue_work(p_utils->wq, &p_utils->work);
+    amlbt_intf_queue_work(p_utils->wq, &p_utils->work);
 
     hrtimer_forward_now(timer, ms_to_ktime(TIMER_INTERVAL_MS));
     return HRTIMER_RESTART;

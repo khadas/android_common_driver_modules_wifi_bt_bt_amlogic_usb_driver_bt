@@ -40,6 +40,8 @@ typedef struct
     unsigned int isolation;
     unsigned char firmware_start;
     unsigned long shutdown_value;
+    unsigned int notify_trig;
+    struct completion notify_comp;
 } w2_sdio_bt_t;
 
 int amlbt_w2s_init(void);

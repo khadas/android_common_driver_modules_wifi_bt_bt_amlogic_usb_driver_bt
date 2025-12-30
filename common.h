@@ -282,18 +282,22 @@ enum usb_udev_state {
     USB_SUSPENDED
 };
 
-#define HCI_MAX_EVENT_SIZE    260
-#define HCI_MAX_ACL_SIZE      1021
-#define HCI_MAX_FRAME_SIZE    (HCI_MAX_ACL_SIZE + 7)
-#define HCI_COMMAND_PKT       0x01
-#define HCI_ACLDATA_PKT       0x02
-#define HCI_SCODATA_PKT       0x03
-#define HCI_EVENT_PKT         0x04
-#define HCI_ISO_PKT           0x05
-#define HCI_15P4_PKT          0x10
+#define HCI_MAX_EVENT_SIZE                260
+#define HCI_MAX_ACL_SIZE                  1021
+#define HCI_MAX_FRAME_SIZE                (HCI_MAX_ACL_SIZE + 7)
+#define HCI_COMMAND_PKT                   0x01
+#define HCI_ACLDATA_PKT                   0x02
+#define HCI_SCODATA_PKT                   0x03
+#define HCI_EVENT_PKT                     0x04
+#define HCI_ISO_PKT                       0x05
+#define HCI_15P4_PKT                      0x10
 
-#define HCI_NO_TYPE           0xfe
-#define HCI_VENDOR_PKT        0xff
+#define HCI_NO_TYPE                       0xfe
+#define HCI_VENDOR_PKT                    0xff
+
+//hci cmd opcode
+#define HCI_RESOLVING_LIST_CMD            0x2027
+#define RESOLVING_LIST_LEN                40
 
 gdsl_fifo_t *gdsl_fifo_init(unsigned int len, unsigned char *base_addr);
 void gdsl_fifo_deinit(gdsl_fifo_t *p_fifo);
@@ -306,6 +310,7 @@ unsigned int gdsl_fifo_get_data(gdsl_fifo_t *p_fifo, unsigned char *buff, unsign
 //unsigned int gdsl_read_data(gdsl_fifo_t *p_fifo, unsigned char *data, unsigned int len, unsigned int ep);
 //unsigned int gdsl_write_data_by_ep(gdsl_fifo_t *p_fifo, unsigned char *data, unsigned int len, unsigned int ep);
 unsigned int gdsl_fifo_update_r(gdsl_fifo_t *p_fifo, unsigned int len);
+void amlbt_intf_queue_work(struct workqueue_struct *wq , struct work_struct *work);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
 
@@ -377,7 +382,7 @@ typedef void (*wrs_sdio_inf)(unsigned char* buf, unsigned char* addr, unsigned i
 #define BTD(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_DEBUG) printk(KERN_INFO "BTD:" fmt, ## arg)
 #define BTI(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_INFO) printk(KERN_INFO "BTI:" fmt, ## arg)
 #define BTP(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_POINT) printk(KERN_INFO "BTP:" fmt, ## arg)
-#define BTW(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_WARN) printk(KERN_ERR "BTW:" fmt, ## arg)
+#define BTW(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_WARN) printk(KERN_WARNING  "BTW:" fmt, ## arg)
 #define BTE(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_ERROR) printk(KERN_ERR "BTE:" fmt, ## arg)
 #define BTF(fmt, arg...) /*if (g_dbg_level >= LOG_LEVEL_FATAL)*/ printk(KERN_ERR "BTF:" fmt, ## arg)
 

@@ -19,6 +19,18 @@ unsigned int amlbt_if_type = AMLBT_TRANS_UNKNOWN;
 unsigned int polling_time = 8000;
 unsigned int amlbt_ft_mode = 0;
 
+void amlbt_intf_queue_work(struct workqueue_struct *wq , struct work_struct *work)
+{
+    if (wq == NULL)
+    {
+        BTE("%s:%d Failed workqueue is NULL:\n", __func__, __LINE__);
+    }
+    else
+    {
+        queue_work(wq, work);
+    }
+}
+
 gdsl_fifo_t *gdsl_fifo_init(unsigned int len, unsigned char *base_addr)
 {
     gdsl_fifo_t *p_fifo = (gdsl_fifo_t *)kzalloc(sizeof(gdsl_fifo_t), GFP_DMA|GFP_ATOMIC);

@@ -43,6 +43,7 @@
 #include <linux/of_gpio.h>
 #include <linux/version.h>
 #include <linux/mmc/sdio_func.h>
+#include <linux/kobject.h>
 
 #include "common.h"
 #include "amlbt.h"
@@ -141,6 +142,8 @@ extern struct sdio_func *aml_priv_to_func(int func_n);
 extern unsigned int get_resume_method(void);
 #endif
 extern unsigned int g_aml_device_id;
+extern int aml_register_recovery_event(struct notifier_block *nb);
+extern int aml_unregister_recovery_event(struct notifier_block *nb);
 
 //extern unsigned char aml_wifi_detect_bt_status __attribute__((weak));
 
@@ -165,6 +168,8 @@ static long amlbt_ioctl(struct file* filp, unsigned int cmd, unsigned long arg);
 static long amlbt_compat_ioctl(struct file* filp, unsigned int cmd, unsigned long arg);
 #endif
 static void amlbt_w2s_resume_work(struct work_struct *work);
+static int bt_event_handler(struct notifier_block *nb, unsigned long event, void *data);
+static void amlbt_trigger_uevent(int state);
 
 static void amlbt_dev_release(struct device *dev)
 {
@@ -207,6 +212,57 @@ static const struct file_operations amlbt_sdio_fops =
     .poll       = NULL,
     .fasync     = NULL
 };
+
+static struct notifier_block bt_nb =
+{
+    .notifier_call = bt_event_handler,
+};
+
+static int bt_event_handler(struct notifier_block *nb, unsigned long event, void *data)
+{
+    w2_sdio_bt_t *p_sdio = &sdio_bt;
+    //unsigned char bt_hw_error[5] = {0x04, 0x10, 0x01, 0x00, 0x00};
+
+    BTI("Consumer received BT event: %lu, [%#x,%#x]\n", event, p_sdio->firmware_start);
+    if (p_sdio->firmware_start)
+    {
+        reinit_completion(&p_sdio->notify_comp);
+        p_sdio->notify_trig = 1;
+        amlbt_trigger_uevent(1);
+        complete(&p_sdio->notify_comp);
+    }
+    else
+    {
+        BTI("%s host crash close finish!\n", __func__);
+    }
+    return NOTIFY_OK;
+}
+
+static void amlbt_trigger_uevent(int state)
+{
+    char *envp[2];
+    int ret;
+    w2_sdio_bt_t *p_sdio = &sdio_bt;
+
+    envp[0] = kzalloc(32, GFP_KERNEL);
+    envp[1] = NULL;
+
+    if (!envp[0])
+    {
+        BTE("%s Failed to allocate memory for uevent envp\n", __func__);
+        return ;
+    }
+
+    snprintf(envp[0], 32, "MYDEVICE_STATE=%d", state);
+    BTI("Sending uevent: %s\n", envp[0]);
+
+    ret = kobject_uevent_env(&p_sdio->dev_device->kobj, KOBJ_CHANGE, envp);
+    if (ret < 0)
+    {
+        BTE("%s Failed to send uevent: %d\n", __func__, ret);
+    }
+    kfree(envp[0]);
+}
 
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
 static int amlbt_bind_bus(void)
@@ -314,7 +370,9 @@ static int amlbt_sdio_res_init(w2_sdio_bt_t *p_sdio)
     p_sdio->system = 1;
     p_sdio->irq_handle = 0;
     p_sdio->shutdown_value = 0;
+    p_sdio->notify_trig = 0;
 
+    init_completion(&p_sdio->notify_comp);
     INIT_WORK(&p_sdio->resume_work, amlbt_w2s_resume_work);
     INIT_WORK(&p_sdio->wake_work, amlbt_wake_func);
     p_sdio->resume_wq = create_singlethread_workqueue("resume_wq");
@@ -336,7 +394,7 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
     if (p_sdio->irq_handle)
     {
         BTI("irq\n");
-        queue_work(p_sdio->wake_work_wq, &p_sdio->wake_work);
+        amlbt_intf_queue_work(p_sdio->wake_work_wq, &p_sdio->wake_work);
     }
     return IRQ_HANDLED;
 }
@@ -866,14 +924,7 @@ static int amlbt_sdio_resume(struct platform_device *dev)
 
         if (atomic_read(&g_wifi_pm.bus_suspend_cnt) != 0)
         {
-            if (p_sdio->resume_wq == NULL)
-            {
-                BTE("%s create_resume_workqueue failed! \n", __func__);
-            }
-            else
-            {
-                queue_work(p_sdio->resume_wq, &p_sdio->resume_work);
-            }
+            amlbt_intf_queue_work(p_sdio->resume_wq, &p_sdio->resume_work);
         }
         else
         {
@@ -1326,9 +1377,18 @@ static int amlbt_sdio_fops_open(struct inode *inode, struct file *file)
 
 static int amlbt_sdio_fops_close(struct inode *inode, struct file *file)
 {
+    w2_sdio_bt_t *p_sdio = &sdio_bt;
     BTI("%s, version:%s \n", __func__, AML_W2S_VERSION);
 
     amlbt_show_fw_debug_info();
+    if (p_sdio->notify_trig)
+    {
+        if (!completion_done(&p_sdio->notify_comp))
+        {
+            BTI("Waiting for exception task to finish...\n");
+            wait_for_completion(&p_sdio->notify_comp);
+        }
+    }
     amlbt_unregister_interrupt_gpio(&sdio_bt);
     amlbt_sdio_res_deinit(&sdio_bt);
     if (!sdio_bt.shutdown_value)
@@ -1504,6 +1564,7 @@ int amlbt_w2s_init(void)
     amlbt_bind_bus();
 #endif
     amlbt_rc_list_init(sdio_bt.dev_device, NULL, NULL, amlbt_sdio_write_sram, amlbt_sdio_read_sram);
+    aml_register_recovery_event(&bt_nb);
 
     return ret;
 }
@@ -1515,6 +1576,7 @@ void amlbt_w2s_exit(void)
 
     BTI("%s, log level:%d \n", __func__, g_dbg_level);
 
+    aml_unregister_recovery_event(&bt_nb);
     amlbt_rc_list_deinit(sdio_bt.dev_device);
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 10, 0)
     amlbt_unbind_bus();

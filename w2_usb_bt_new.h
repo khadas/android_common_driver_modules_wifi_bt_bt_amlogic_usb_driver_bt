@@ -9,6 +9,12 @@
 #ifndef __W2_USB_BT_NEW_H__
 #define __W2_USB_BT_NEW_H__
 
+typedef struct _rpa_list_t
+{
+    unsigned char info[40];
+    unsigned int used;
+} rpa_list_t;
+
 typedef struct
 {
     struct cdev dev_cdev;
@@ -36,6 +42,7 @@ typedef struct
     unsigned int rd_state; //read state
     unsigned int project;
     unsigned int manf_cnt;
+    unsigned int loop_cnt;
 
     //rx fifo
     gdsl_fifo_t *fw_type_fifo;
@@ -90,6 +97,8 @@ typedef struct
     int irq;
     struct workqueue_struct *rx_work_wq;
     struct work_struct rx_work;
+    //rpa list
+    rpa_list_t rpa_list[8];
 } w2_usb_bt_new_t;
 
 int amlbt_w2u_new_init(void);
