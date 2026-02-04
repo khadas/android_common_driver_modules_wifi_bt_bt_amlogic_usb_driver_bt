@@ -19,6 +19,7 @@ typedef struct
     const unsigned char *iccm_buf;
     const unsigned char *dccm_buf;
     int irq;
+    int gpio_num;
     unsigned int irq_handle;
     struct work_struct wake_work;
     struct workqueue_struct *wake_work_wq;

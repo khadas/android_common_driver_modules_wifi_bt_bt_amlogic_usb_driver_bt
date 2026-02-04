@@ -1927,6 +1927,23 @@ static int amlbt_register_interrupt_gpio(w2_usb_bt_new_t *p_bt)
         return -1;
     }
     BTI("%s find gpio %d success!\n", __func__, gpio_num);
+
+    ret = gpio_request(gpio_num, "btwakeup_gpio");
+    if (ret)
+    {
+        BTE("Failed to request gpio %d: %d\n", gpio_num, ret);
+        return ret;
+    }
+    ret = gpio_direction_input(gpio_num);
+    if (ret)
+    {
+        BTE("Failed to set gpio %d as input: %d\n", gpio_num, ret);
+        gpio_free(gpio_num);
+        return ret;
+    }
+    p_bt->gpio_num = gpio_num;
+    BTI("%s gpio request and direction success!\n", __func__);
+
     irq = gpio_to_irq(gpio_num);
     if (irq < 0)
     {
@@ -1955,6 +1972,12 @@ static void amlbt_unregister_interrupt_gpio(w2_usb_bt_new_t *p_bt)
         BTI("%s free irq %d success!\n", __func__, p_bt->irq);
         free_irq(p_bt->irq, p_bt->dev_device);
         p_bt->irq = -1;
+    }
+
+    if (p_bt->gpio_num > 0)
+    {
+        gpio_free(p_bt->gpio_num);
+        p_bt->gpio_num = -1;
     }
 }
 

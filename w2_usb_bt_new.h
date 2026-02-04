@@ -95,6 +95,7 @@ typedef struct
     u64 wait_start;
     //irq
     int irq;
+    int gpio_num;
     struct workqueue_struct *rx_work_wq;
     struct work_struct rx_work;
     //rpa list

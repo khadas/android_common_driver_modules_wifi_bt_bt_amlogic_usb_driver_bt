@@ -195,7 +195,6 @@ static void aml_pci_write_for_bt_safe(u32 val, int base, u32 offset);
 static int bt_event_handler(struct notifier_block *nb, unsigned long event, void *data);
 static void amlbt_trigger_uevent(int state);
 
-
 static uint32_t aml_pci_read_for_bt_safe(int base, u32 offset)
 {
    if (!g_aml_plat_pci)
@@ -282,6 +281,23 @@ static int amlbt_register_interrupt_gpio(w2_pcie_bt_t *p_bt)
         return -1;
     }
     BTI("%s find gpio %d success!\n", __func__, gpio_num);
+
+    ret = gpio_request(gpio_num, "btwakeup_gpio");
+    if (ret)
+    {
+        BTE("Failed to request gpio %d: %d\n", gpio_num, ret);
+        return ret;
+    }
+    ret = gpio_direction_input(gpio_num);
+    if (ret)
+    {
+        BTE("Failed to set gpio %d as input: %d\n", gpio_num, ret);
+        gpio_free(gpio_num);
+        return ret;
+    }
+    p_bt->gpio_num = gpio_num;
+    BTI("%s gpio request and direction success!\n", __func__);
+
     irq = gpio_to_irq(gpio_num);
     if (irq < 0)
     {
@@ -312,6 +328,12 @@ static void amlbt_unregister_interrupt_gpio(w2_pcie_bt_t *p_bt)
     {
         free_irq(p_bt->irq, p_bt->dev_device);
         p_bt->irq = -1;
+    }
+
+    if (p_bt->gpio_num > 0)
+    {
+        gpio_free(p_bt->gpio_num);
+        p_bt->gpio_num = -1;
     }
 }
 
