@@ -65,6 +65,7 @@
 #define DCCM_RAM_BASE           (0xd00000)
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
+#define MAX_DOWNLOAD_RETRY      10
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -937,37 +938,6 @@ static void amlbt_unregister_early_suspend(struct platform_device *dev)
     unregister_early_suspend(&pcie_bt.early_suspend);
 }
 
-static void amlbt_pcie_register(void)
-{
-    unsigned int alive = atomic_read(&g_wifi_pm.wifi_enable);
-
-    if (alive)
-    {
-        BTI("wifi alive %#x\n", alive);
-    }
-    else if (!g_pci_driver_insmoded)
-    {
-        BTI("wifi not alive %#x\n", g_pci_driver_insmoded);
-        aml_pci_insmod();
-        usleep_range(100000, 100000);
-    }
-}
-
-static void amlbt_pcie_unregister(void)
-{
-    unsigned int alive = atomic_read(&g_wifi_pm.wifi_enable);
-
-    if (alive)
-    {
-        BTI("wifi alive %#x\n", alive);
-    }
-    else if (g_pci_driver_insmoded)
-    {
-        BTI("wifi not alive %#x\n", g_pci_driver_insmoded);
-        aml_pci_rmmod();
-    }
-}
-
 static int amlbt_pcie_probe(struct platform_device *dev)
 {
     BTI("%s \n", __func__);
@@ -1095,6 +1065,7 @@ static void amlbt_show_fw_debug_info(void)
 static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
 {
     int ret = 0;
+    unsigned int retry = 0;
     unsigned int offset = 0;
     unsigned int remain_len = 0;
     unsigned int iccm_base_addr = BT_ICCM_AHB_BASE + ICCM_ROM_SIZE;
@@ -1122,6 +1093,11 @@ static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
         if (check_buf != val)
         {
             BTE("Firmware iccm check error! val:%#x, check_buf:%#x, offset %#x\n", val, check_buf, offset);
+            if (retry < MAX_DOWNLOAD_RETRY)
+            {
+                retry++;
+                continue;
+            }
             ret = -1;
             goto error;
         }
@@ -1132,6 +1108,7 @@ static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
 
     BTI("Firmware iccm check pass, offset %#x\n", offset);
     offset = 0;
+    retry = 0;
     remain_len = DCCM_SIZE;
     //to do download bt fw
     BTI("amlbt_sdio_download_firmware:dccm size %#x, remain_len %#x\n", DCCM_SIZE, remain_len);
@@ -1143,9 +1120,15 @@ static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)
         if (check_buf != val)
         {
             BTE("Firmware dccm check error! val:%#x, check_buf:%#x, offset %#x\n", val, check_buf, offset);
+            if (retry < MAX_DOWNLOAD_RETRY)
+            {
+                retry++;
+                continue;
+            }
             ret = -1;
             goto error;
         }
+
         offset += DOWNLOAD_SIZE;
         remain_len -= DOWNLOAD_SIZE;
         dccm_base_addr += DOWNLOAD_SIZE;
@@ -1240,7 +1223,6 @@ static int amlbt_load_firmware(w2_pcie_bt_t *p_bt)
     return 0;
 }
 
-
 static int amlbt_pcie_fops_open(struct inode *inode, struct file *file)
 {
     int ret = 0;
@@ -1249,7 +1231,6 @@ static int amlbt_pcie_fops_open(struct inode *inode, struct file *file)
     BTI("%s, version:%s \n", __func__, AML_W2P_VERSION);
 
     file->private_data = &pcie_bt;
-    amlbt_pcie_register();
     amlbt_load_conf(&pcie_bt);
     amlbt_pcie_res_init(p_pcie);
     //clear fw lowpower
@@ -1259,7 +1240,6 @@ static int amlbt_pcie_fops_open(struct inode *inode, struct file *file)
     {
         BTI("amlbt_load_firmware failed!\n");
         amlbt_pcie_res_deinit(&pcie_bt);
-        amlbt_pcie_unregister();
         return -EIO;
     }
     pcie_bt.firmware_start = 1;
@@ -1286,10 +1266,6 @@ static int amlbt_pcie_fops_close(struct inode *inode, struct file *file)
     }
     amlbt_pcie_res_deinit(p_pcie);
     amlbt_unregister_interrupt_gpio(&pcie_bt);
-    if (!p_pcie->shutdown_value)
-    {
-        amlbt_pcie_unregister();
-    }
 
     return 0;
 }

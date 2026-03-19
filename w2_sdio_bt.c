@@ -65,6 +65,7 @@
 #define DCCM_RAM_BASE           (0xd00000)
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
+#define MAX_DOWNLOAD_RETRY      10
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -1425,6 +1426,7 @@ static int amlbt_sdio_fops_close(struct inode *inode, struct file *file)
 static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
 {
     int ret = 0;
+    unsigned int retry = 0;
     unsigned int offset = 0;
     unsigned int remain_len = 0;
     unsigned int iccm_base_addr = BT_ICCM_AHB_BASE + ICCM_ROM_SIZE;
@@ -1460,6 +1462,11 @@ static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
             if (memcmp(check_buf, &p_sdio->iccm_buf[offset], remain_len))
             {
                 BTE("Firmware iccm check2 error! offset %#x\n", offset);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -1475,6 +1482,11 @@ static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
             if (memcmp(check_buf, &p_sdio->iccm_buf[offset], DOWNLOAD_SIZE))
             {
                 BTE("Firmware iccm check error! offset %#x\n", offset);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -1487,6 +1499,7 @@ static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
 
     BTI("Firmware iccm check pass, offset %#x\n", offset);
     offset = 0;
+    retry = 0;
     remain_len = DCCM_SIZE;
     //to do download bt fw
     BTI("amlbt_sdio_download_firmware:dccm size %#x, remain_len %#x\n", DCCM_SIZE, remain_len);
@@ -1500,6 +1513,11 @@ static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
             if (memcmp(check_buf, &p_sdio->dccm_buf[offset], remain_len))
             {
                 BTE("Firmware dccm check2 error! offset %#x\n", offset);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -1515,6 +1533,11 @@ static int amlbt_sdio_download_firmware(w2_sdio_bt_t *p_sdio)
             if (memcmp(check_buf, &p_sdio->dccm_buf[offset], DOWNLOAD_SIZE))
             {
                 BTE("Firmware dccm check error! offset %#x\n", offset);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }

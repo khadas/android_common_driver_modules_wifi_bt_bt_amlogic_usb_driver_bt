@@ -164,6 +164,7 @@ enum bt_rx_state {
 #define DCCM_RAM_BASE           (0xd00000)
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
+#define MAX_DOWNLOAD_RETRY      10
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -1039,6 +1040,10 @@ static int amlbt_resume_fw(w2_usb_bt_new_t *p_bt)
     int wait_cnt = 0;
     int retry_cnt = 0;
     int ret;
+    unsigned int key_value = 0;
+    unsigned int reg_value = 0;
+    unsigned int wake_value = 0;
+
     //wait usb bus ready
     //if ((atomic_read(&g_wifi_pm.bus_suspend_cnt) == 0 && (enum usb_udev_state)g_udev->state == USB_CONFIGURED)
     //                            || bus_state_detect.is_recy_ongoing)
@@ -1067,11 +1072,14 @@ wake_retry:
          //fw will clear bit after wake done
         do
         {
-            ret = amlbt_aon_addr_bit_get(RG_AON_A17, 29);
+            ret = amlbt_read_word(RG_AON_A17, USB_EP2, &reg_value);
             if (ret == -1)
             {
                 goto error;
             }
+            key_value = (reg_value >> 5) & 0x3;
+            wake_value = (reg_value >> 29) & 0x1;
+            BTI("reg value: %#x, key value:%#x, wake value:%#x\n", reg_value, key_value, wake_value);
             usleep_range(10000, 10000);
             if (wait_cnt++ > 5)//wait 50ms
             {
@@ -1080,7 +1088,16 @@ wake_retry:
                     goto wake_retry;
                 break;
             }
-        } while (ret);
+        } while (wake_value);
+#ifdef  CONFIG_AMLOGIC_GX_SUSPEND
+        if ((get_resume_method() == BT_WAKEUP))
+        {
+            if (!key_value)
+            {
+                BTE("%s bt wake no write key value\n", __func__);
+            }
+        }
+#endif
         amlbt_clear_rclist_from_firmware();
         amlbt_intf_queue_work(p_bt->write_work_wq, &p_bt->write_work);
     }
@@ -1726,12 +1743,6 @@ static void amlbt_w2u_resume_work(struct work_struct *work)
         p_bt->input_key = 1;
     }
 #endif
-    ret = amlbt_read_word(RG_AON_A17, USB_EP2, &key_value);
-    if (ret != 0)
-    {
-        BTE("Read key value Failed : %d\n", ret);
-    }
-    BTI("reg value: %#x, key value:%#x\n", key_value, ((key_value >> 5) & 0x3));
     ret = amlbt_resume_fw(p_bt);
     if (ret == -1)
     {
@@ -2100,12 +2111,6 @@ static int amlbt_resume(struct platform_device *dev)
                 p_bt->input_key = 1;
             }
 #endif
-            ret = amlbt_read_word(RG_AON_A17, USB_EP2, &key_value);
-            if (ret != 0)
-            {
-                BTE("Read key value Failed : %d\n", ret);
-            }
-            BTI("reg value: %#x, key value:%#x\n", key_value, ((key_value >> 5) & 0x3));
             ret = amlbt_resume_fw(p_bt);
             if (ret == -1)
             {
@@ -3099,7 +3104,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
             return -1;
         }
     }
-    BTP("type fifo %d:w %#lx, r %#lx\n", type_size, (unsigned long)p_bt->fw_type_fifo->w, (unsigned long)p_bt->fw_type_fifo->r);
+    BTP("T %d:w %#lx, r %#lx\n", type_size, (unsigned long)p_bt->fw_type_fifo->w, (unsigned long)p_bt->fw_type_fifo->r);
     BTP("[%#x,%#x,%#x,%#x]\n", type_buff[0], type_buff[4], type_buff[8], type_buff[12]);
     p_bt->fw_type_fifo->r = read_fifo.r;
 
@@ -3119,7 +3124,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
         read_fifo.size = FIFO_FW_EVT_LEN;
         evt_size = gdsl_fifo_get_data(&read_fifo, fw_read_buff, FIFO_FW_EVT_LEN);
     }
-    BTP("evt fifo:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_evt_fifo->w, (unsigned long)p_bt->fw_evt_fifo->r);
+    BTP("E:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_evt_fifo->w, (unsigned long)p_bt->fw_evt_fifo->r);
     if (evt_size)
     {
         if (evt_size > FIFO_FW_EVT_LEN)
@@ -3128,7 +3133,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
             return -1;
         }
         p_bt->fw_evt_fifo->r = read_fifo.r;
-        BTP("event: %d, %#x,%#x,%#x,%#x,%#x,%#x\n",evt_size, fw_read_buff[0], fw_read_buff[1],fw_read_buff[2], fw_read_buff[3],fw_read_buff[4], fw_read_buff[5]);
+        BTP("E: %d, %#x,%#x\n",evt_size, fw_read_buff[4], fw_read_buff[5]);
 
         if (-1 == amlbt_split_event_packets(fw_read_buff, evt_size, &p_bt->dr_evt_skb_queue))
         {
@@ -3166,7 +3171,7 @@ static int amlbt_firmware_data_process(w2_usb_bt_new_t *p_bt)
         read_fifo.size = FIFO_FW_DATA_LEN;
         data_size = gdsl_fifo_get_data(&read_fifo, fw_read_buff, FIFO_FW_DATA_LEN);
     }
-    BTP("acl fifo:w %#lx, r %#lx\n", (unsigned long)p_bt->fw_data_fifo->w, (unsigned long)p_bt->fw_data_fifo->r);
+    BTP("A :w %#lx, r %#lx\n", (unsigned long)p_bt->fw_data_fifo->w, (unsigned long)p_bt->fw_data_fifo->r);
     if (data_size)
     {
         if (data_size > FIFO_FW_DATA_LEN)
@@ -3316,6 +3321,7 @@ static void amlbt_usb_fw_rx_work(struct work_struct *work)
 static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
 {
     int ret = 0;
+    unsigned int retry = 0;
     unsigned int offset = 0;
     unsigned int remain_len = 0;
     unsigned int iccm_base_addr = BT_ICCM_AHB_BASE + ICCM_ROM_SIZE;
@@ -3341,7 +3347,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)rom_base_addr, remain_len, USB_EP2);
             if (memcmp(check_buf, &p_bt->rom_buf[offset], remain_len))
             {
-                BTE("Firmware rom check2 error! offset %#x\n", offset);
+                BTE("Firmware rom check2 error! addr %#x offset %#x, retry:%d\n",
+                    rom_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -3354,7 +3366,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)rom_base_addr, DOWNLOAD_SIZE, USB_EP2);
             if (memcmp(check_buf, &p_bt->rom_buf[offset], DOWNLOAD_SIZE))
             {
-                BTE("Firmware rom check error! offset %#x\n", offset);
+                BTE("Firmware rom check error! addr %#x offset %#x, retry:%d\n",
+                    rom_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -3368,6 +3386,7 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
     //download bt iccm
     remain_len = ICCM_SIZE;
     offset = 0;
+    retry = 0;
     BTI("amlbt_download_firmware:iccm size %#x, remain_len %#x\n", ICCM_SIZE, remain_len);
     while (offset < ICCM_SIZE)
     {
@@ -3378,7 +3397,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)iccm_base_addr, remain_len, USB_EP2);
             if (memcmp(check_buf, &p_bt->iccm_buf[offset], remain_len))
             {
-                BTE("Firmware iccm check2 error! offset %#x\n", offset);
+                BTE("Firmware iccm check2 error! addr %#x offset %#x retry\n",
+                    iccm_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -3393,7 +3418,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)iccm_base_addr, DOWNLOAD_SIZE, USB_EP2);
             if (memcmp(check_buf, &p_bt->iccm_buf[offset], DOWNLOAD_SIZE))
             {
-                BTE("Firmware iccm check error! offset %#x\n", offset);
+                BTE("Firmware iccm check error! addr %#x offset %#x retry\n",
+                    iccm_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -3406,6 +3437,7 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
 
     BTI("Firmware iccm check pass, offset %#x\n", offset);
     offset = 0;
+    retry = 0;
     remain_len = DCCM_SIZE;
     //download bt dccm
     BTI("amlbt_download_firmware:dccm size %#x, remain_len %#x\n", DCCM_SIZE, remain_len);
@@ -3418,7 +3450,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)dccm_base_addr, remain_len, USB_EP2);
             if (memcmp(check_buf, &p_bt->dccm_buf[offset], remain_len))
             {
-                BTE("Firmware dccm check2 error! offset %#x\n", offset);
+                BTE("Firmware dccm check2 error! addr %#x offset %#x retry\n",
+                    dccm_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
@@ -3433,7 +3471,13 @@ static int amlbt_download_firmware(w2_usb_bt_new_t *p_bt)
             amlbt_read_sram(check_buf, (unsigned char *)(unsigned long)dccm_base_addr, DOWNLOAD_SIZE, USB_EP2);
             if (memcmp(check_buf, &p_bt->dccm_buf[offset], DOWNLOAD_SIZE))
             {
-                BTE("Firmware dccm check error! offset %#x\n", offset);
+                BTE("Firmware dccm check error! addr %#x offset %#x retry\n",
+                    dccm_base_addr, offset, retry);
+                if (retry < MAX_DOWNLOAD_RETRY)
+                {
+                    retry++;
+                    continue;
+                }
                 ret = -1;
                 goto error;
             }
