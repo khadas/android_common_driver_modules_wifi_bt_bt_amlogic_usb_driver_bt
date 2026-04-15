@@ -378,14 +378,34 @@ typedef void (*wrs_sdio_inf)(unsigned char* buf, unsigned char* addr, unsigned i
 #define AMLBT_TRANS_W2_USB          0x05
 #define AMLBT_TRANS_W2L_USB         0x06
 
-#define BTA(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_ALL) printk(KERN_INFO "BTA:" fmt, ## arg)
-#define BTD(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_DEBUG) printk(KERN_INFO "BTD:" fmt, ## arg)
-#define BTI(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_INFO) printk(KERN_INFO "BTI:" fmt, ## arg)
-#define BTP(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_POINT) printk(KERN_INFO "BTP:" fmt, ## arg)
-#define BTW(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_WARN) printk(KERN_WARNING  "BTW:" fmt, ## arg)
-#define BTE(fmt, arg...) if (g_dbg_level >= LOG_LEVEL_ERROR) printk(KERN_ERR "BTE:" fmt, ## arg)
-#define BTF(fmt, arg...) /*if (g_dbg_level >= LOG_LEVEL_FATAL)*/ printk(KERN_ERR "BTF:" fmt, ## arg)
+/* Debug print macros with log level filtering */
+#define BTF(fmt, ...) printk(KERN_ERR "BTF:" fmt, ##__VA_ARGS__)  /**< Fatal level (always printed) */
+#define BTE(fmt, ...) printk(KERN_ERR "BTE:" fmt, ##__VA_ARGS__)  /**< Error level (always printed) */
+#define BTW(fmt, ...) printk(KERN_WARNING "BTW:" fmt, ##__VA_ARGS__) /**< Warning level (always printed) */
+#define BTI(fmt, ...) printk(KERN_INFO "BTI:" fmt, ##__VA_ARGS__)  /**< Info level (always printed) */
 
+#ifdef CONFIG_AML_BT_PRINT_DEBUG
+/* Debug macros with level filtering (only enabled when CONFIG_AML_BT_PRINT_DEBUG is defined) */
+#define BTP(fmt, ...) do { \
+    if (g_dbg_level >= LOG_LEVEL_POINT) \
+        printk(KERN_INFO "BTP:" fmt, ##__VA_ARGS__); \
+} while (0) /**< Point level debug */
+
+#define BTD(fmt, ...) do { \
+    if (g_dbg_level >= LOG_LEVEL_DEBUG) \
+        printk(KERN_INFO "BTD:" fmt, ##__VA_ARGS__); \
+} while (0) /**< Debug level */
+
+#define BTA(fmt, ...) do { \
+    if (g_dbg_level >= LOG_LEVEL_ALL) \
+        printk(KERN_INFO "BTA:" fmt, ##__VA_ARGS__); \
+} while (0) /**< All level debug */
+#else
+/* When debug is disabled, define debug macros as no-ops */
+#define BTP(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define BTD(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define BTA(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#endif
 
 //input device
 #define INPUT_NAME                "input_btdrv"

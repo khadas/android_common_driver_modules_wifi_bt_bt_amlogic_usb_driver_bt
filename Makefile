@@ -6,6 +6,8 @@ M ?= $(PWD)
 
 AMLBT_MOD_NAME = aml_bt
 
+CONFIG_AML_BT_PRINT_DEBUG ?= n
+
 AMLBT_CFILES := w2_sdio_bt.c \
 				w2_pcie_bt.c \
 				w2_usb_bt_new.c \
@@ -22,6 +24,10 @@ $(AMLBT_MOD_NAME)-objs := $(AMLBT_CFILES:.c=.o)
 # Common
 ###############################################################################
 obj-m += $(AMLBT_MOD_NAME).o
+
+ifeq ($(CONFIG_AML_BT_PRINT_DEBUG), y)
+	EXTRA_CFLAGS += -DCONFIG_AML_BT_PRINT_DEBUG
+endif
 
 EXTRA_CFLAGS += \
 	-Wno-pointer-to-int-cast -Wno-format \

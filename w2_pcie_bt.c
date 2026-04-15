@@ -66,6 +66,7 @@
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
 #define MAX_DOWNLOAD_RETRY      10
+#define DEBUG_DCCM_ADDR         0x40a4f8  //Store information about the firmware crash
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -1046,20 +1047,31 @@ static void amlbt_pcie_shutdown(struct platform_device *dev)
 
 static void amlbt_show_fw_debug_info(void)
 {
-    unsigned int value = 0;
+    unsigned int value1 = 0, value2 = 0, value3 = 0;
+    unsigned int i;
+
     BTI("PMU 0x00f03040:%#x \n", aml_pci_read_for_bt_safe(AML_ADDR_AON, REG_PMU_POWER_CFG));
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc1 0x200034:%#x\n", value);
+    value1 = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
+    value1 = (value1 >> 6);
+    BTI("pc1 0x200034:%#x\n", value1);
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc2 0x200034:%#x\n", value);
+    value2 = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
+    value2 = (value2 >> 6);
+    BTI("pc2 0x200034:%#x\n", value2);
     usleep_range(10000, 10000);
-    value = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc3 0x200034:%#x\n", value);
+    value3 = aml_pci_read_for_bt_safe(AML_ADDR_CPU, REG_FW_PC);
+    value3 = (value3 >> 6);
+    BTI("pc3 0x200034:%#x\n", value3);
+
+    if (value1 == value2 && value2 == value3)
+    {
+        for (i = 0; i < 32; i++) //32 *int
+        {
+            value1 = aml_pci_read_for_bt_safe(AML_ADDR_CPU, DEBUG_DCCM_ADDR + i*4);
+            BTI("%#x: %#x \n", DEBUG_DCCM_ADDR+i*4, value1);
+        }
+    }
 }
 
 static int amlbt_pcie_download_firmware(w2_pcie_bt_t *p_bt)

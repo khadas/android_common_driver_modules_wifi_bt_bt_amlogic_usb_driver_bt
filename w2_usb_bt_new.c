@@ -165,6 +165,7 @@ enum bt_rx_state {
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
 #define MAX_DOWNLOAD_RETRY      10
+#define DEBUG_DCCM_ADDR         0x40a4f8  //Store information about the firmware crash
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -212,8 +213,11 @@ enum bt_drv_state
 #define RG_BT_PMU_A18                             (CHIP_BT_PMU_REG_BASE + 0x48)
 #define RG_BT_PMU_A20                             (CHIP_BT_PMU_REG_BASE + 0x50)
 #define RG_BT_PMU_A22                             (CHIP_BT_PMU_REG_BASE + 0x58)
+#define RG_BT_PMU_A30                             (CHIP_BT_PMU_REG_BASE + 0x78)
 
 #define CHIP_INTF_REG_BASE               (0xf00000)
+#define RG_AON_A07                                (CHIP_INTF_REG_BASE + 0x1c)
+#define RG_AON_A09                                (CHIP_INTF_REG_BASE + 0x24)
 #define RG_AON_A15                                (CHIP_INTF_REG_BASE + 0x3c)
 #define RG_AON_A16                                (CHIP_INTF_REG_BASE + 0x40)
 #define RG_AON_A17                                (CHIP_INTF_REG_BASE + 0x44)
@@ -2527,42 +2531,122 @@ static int amlbt_load_firmware(w2_usb_bt_new_t *p_bt)
 
 static int amlbt_show_fw_debug_info(void)
 {
-    unsigned int value = 0;
+    unsigned int value1 = 0, value2 = 0, value3 = 0;
     int ret = 0;
+    unsigned char debug_fw[128] = {0}; //32 *int
+    unsigned int *p_int;
+    unsigned int i;
 
-    ret = amlbt_read_word(REG_PMU_POWER_CFG, USB_EP2, &value);
-    BTI("PMU 0x00f03040:%#x \n", value);
+    ret = amlbt_read_word(REG_PMU_POWER_CFG, USB_EP2, &value1);
+    BTI("PMU 0x00f03040:%#x \n", value1);
     if (ret != 0)
     {
         goto exit;
     }
     usleep_range(10000, 10000);
-    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value);
-    value = (value >> 6);
-    BTI("pc1 0x200034:%#x\n", value);
+    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value1);
+    value1 = (value1 >> 6);
+    BTI("pc1 0x200034:%#x\n", value1);
     if (ret != 0)
     {
         goto exit;
     }
     usleep_range(10000, 10000);
-    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value);
-    value = (value >> 6);
-    BTI("pc2 0x200034:%#x\n", value);
+    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value2);
+    value2 = (value2 >> 6);
+    BTI("pc2 0x200034:%#x\n", value2);
     if (ret != 0)
     {
         goto exit;
     }
     usleep_range(10000, 10000);
-    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value);
-    value = (value >> 6);
-    BTI("pc3 0x200034:%#x\n", value);
+    ret = amlbt_read_word(REG_FW_PC, USB_EP2, &value3);
+    value3 = (value3 >> 6);
+    BTI("pc3 0x200034:%#x\n", value3);
     if (ret != 0)
     {
         goto exit;
     }
+    if (value1 == value2 && value2 == value3)
+    {
+        ret = amlbt_read_sram(debug_fw,
+                              (unsigned char *)(unsigned long)DEBUG_DCCM_ADDR,
+                              sizeof(debug_fw), USB_EP2);
+        if (ret != 0)
+        {
+            goto exit;
+        }
+        p_int = (unsigned int *)debug_fw;
+        for (i = 0; i < sizeof(debug_fw) / 4; i++)
+        {
+            BTI("%#x: %#x \n", DEBUG_DCCM_ADDR+i*4, p_int[i]);
+        }
+    }
+
     return ret;
 exit:
     return ret;
+}
+
+static void amlbt_chip_bt_power_on(void)
+{
+    int ret = 0;
+    unsigned int reg = 0;
+
+    //pull up bt_en
+    ret = amlbt_aon_addr_bit_set(RG_AON_A09, 11);
+    if (ret != 0)
+    {
+        goto error;
+    }
+
+    //check bt_en
+    ret = amlbt_read_word(RG_AON_A07, USB_EP2, &reg);
+    if (ret != 0)
+    {
+        goto error;
+    }
+    BTI("%#x: %#x\n", RG_AON_A07, reg);
+    if (!(reg & BIT(11)))
+    {
+        ret = amlbt_aon_addr_bit_set(RG_AON_A07, 11);
+        if (ret != 0)
+        {
+            goto error;
+        }
+    }
+    //power on bt
+    ret = amlbt_aon_addr_bit_set(RG_BT_PMU_A16, 1);
+    if (ret != 0)
+    {
+        goto error;
+    }
+    usleep_range(10000, 10000);
+    //check bt pmu state
+    ret = amlbt_read_word(RG_BT_PMU_A30, USB_EP2, &reg);
+    if (ret != 0)
+    {
+        goto error;
+    }
+    BTI("%#x: %#x\n", RG_BT_PMU_A30, reg);
+    if ((reg & 0x0f) == PMU_ACT_MODE)   //bit 0~3, PMU ACTIVE
+    {
+        BTI("BT PMU OK\n");
+    }
+    else
+    {
+        BTE("BT PMU ERROR\n");
+    }
+
+    ret = amlbt_aon_addr_bit_clr(RG_BT_PMU_A16, 1);
+    if (ret != 0)
+    {
+        goto error;
+    }
+
+    return ;
+error:
+    BTF("amlbt_chip_bt_power_on failed!");
 }
 
 static int amlbt_open(struct inode *inode, struct file *file)
@@ -2588,6 +2672,7 @@ static int amlbt_open(struct inode *inode, struct file *file)
     }
     else
     {
+        amlbt_chip_bt_power_on();
         ret = amlbt_powersave_clear();
         if (ret != 0)
         {

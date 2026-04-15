@@ -66,6 +66,7 @@
 #define BT_ICCM_AHB_BASE        0x00300000
 #define BT_DCCM_AHB_BASE        0x00400000
 #define MAX_DOWNLOAD_RETRY      10
+#define DEBUG_DCCM_ADDR         0x40a4f8  //Store information about the firmware crash
 
 #ifndef BIT
 #define BIT(_n)  (1 << (_n))
@@ -1349,20 +1350,36 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
 
 static void amlbt_show_fw_debug_info(void)
 {
-    unsigned int value = 0;
+    unsigned int value1 = 0, value2 = 0, value3 = 0;
+    unsigned char debug_fw[128] = {0}; //32 *int
+    unsigned int *p_int;
+    unsigned int i;
+
     BTI("PMU 0x00f03040:%#x \n", amlbt_sdio_read_word(REG_PMU_POWER_CFG));
     usleep_range(10000, 10000);
-    value = amlbt_sdio_read_word(REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc1 0x200034:%#x\n", value);
+    value1 = amlbt_sdio_read_word(REG_FW_PC);
+    value1 = (value1 >> 6);
+    BTI("pc1 0x200034:%#x\n", value1);
     usleep_range(10000, 10000);
-    value = amlbt_sdio_read_word(REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc2 0x200034:%#x\n", value);
+    value2 = amlbt_sdio_read_word(REG_FW_PC);
+    value2 = (value2 >> 6);
+    BTI("pc2 0x200034:%#x\n", value2);
     usleep_range(10000, 10000);
-    value = amlbt_sdio_read_word(REG_FW_PC);
-    value = (value >> 6);
-    BTI("pc3 0x200034:%#x\n", value);
+    value3 = amlbt_sdio_read_word(REG_FW_PC);
+    value3 = (value3 >> 6);
+    BTI("pc3 0x200034:%#x\n", value3);
+
+    if (value1 == value2 && value2 == value3)
+    {
+        amlbt_sdio_read_sram(debug_fw,
+                             (unsigned char *)(unsigned long)DEBUG_DCCM_ADDR,
+                             sizeof(debug_fw));
+        p_int = (unsigned int *)debug_fw;
+        for (i = 0; i < sizeof(debug_fw) / 4; i++)
+        {
+            BTI("%#x: %#x \n", DEBUG_DCCM_ADDR+i*4, p_int[i]);
+        }
+    }
 }
 
 static int amlbt_sdio_fops_open(struct inode *inode, struct file *file)
