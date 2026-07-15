@@ -15,6 +15,104 @@ typedef struct _rpa_list_t
     unsigned int used;
 } rpa_list_t;
 
+/**
+ * \struct amlbt_diag_entry
+ * \brief Diagnostic entry structure
+ *
+ * Represents a single diagnostic log entry.
+ */
+struct amlbt_diag_entry {
+    unsigned char type;                 /**< Entry type */
+    unsigned int cmd_w;                 /**< Command write pointer */
+    unsigned int cmd_r;                 /**< Command read pointer */
+    unsigned int evt_w;                 /**< Event write pointer */
+    unsigned int evt_r;                 /**< Event read pointer */
+    unsigned char  rev_mon;             /**< Month */
+    unsigned char  rev_day;             /**< Day */
+    unsigned char  rev_hour;            /**< Hour */
+    unsigned char  rev_min;             /**< Minute */
+    unsigned char  rev_sec;             /**< Second */
+    unsigned short rev_ms;              /**< Millisecond [0-999] */
+    unsigned char  mon;                 /**< Month */
+    unsigned char  day;                 /**< Day */
+    unsigned char  hour;                /**< Hour */
+    unsigned char  min;                 /**< Minute */
+    unsigned char  sec;                 /**< Second */
+    unsigned short ms;                  /**< Millisecond [0-999] */
+    unsigned char  opcode;              /**< Opcode */
+    unsigned char  info[7];             /**< Additional information */
+    unsigned int fw_log_cnt;            /**< Firmware log count */
+    unsigned int hci_cmd_cnt;           /**< HCI command count */
+    unsigned int rx_queue_len;          /**< Driver rx queue length */
+    unsigned int fw_interrupt_cnt;     /**< Firmware interrupt count */
+    unsigned int work_cnt;             /**< Data work count */
+    unsigned int event_cnt;            /**< Get event count */
+} __packed;
+
+/**
+ * \struct amlbt_diag_time
+ * \brief Diagnostic timestamp structure
+ *
+ * Represents a timestamp for diagnostic logging purposes.
+ * Contains date and time information with millisecond precision.
+ */
+struct amlbt_diag_time
+{
+    unsigned char  mon;                 /**< Month */
+    unsigned char  day;                 /**< Day */
+    unsigned char  hour;                /**< Hour */
+    unsigned char  min;                 /**< Minute */
+    unsigned char  sec;                 /**< Second */
+    unsigned short ms;                  /**< Millisecond [0-999] */
+    unsigned int evt_r;
+    unsigned int evt_w;
+};
+
+/**
+ * \struct amlbt_diag_buf
+ * \brief Diagnostic buffer structure
+ *
+ * Contains diagnostic buffer with entries.
+ */
+struct amlbt_diag_buf
+{
+    unsigned int count;                 /**< Entry count */
+    unsigned int max;                   /**< Maximum entries */
+    unsigned char fw_log[516];          /**< Firmware log buffer */
+    struct amlbt_diag_entry entries[];  /**< Diagnostic entries */
+} __packed;
+
+/**
+ * \struct amlbt_diag_remain_buf
+ * \brief Diagnostic remaining buffer structure
+ *
+ * Contains remaining diagnostic buffer with entries.
+ */
+struct amlbt_diag_remain_buf
+{
+    unsigned int count;                 /**< Entry count */
+    unsigned int max;                   /**< Maximum entries */
+    struct amlbt_diag_entry entries[];  /**< Diagnostic entries */
+};
+
+/**
+ * \struct amlbt_res_diag_t
+ * \brief Diagnostic resource structure
+ *
+ * Contains diagnostic resources and state.
+ */
+typedef struct
+{
+    unsigned long fw_log_cnt;           /**< Firmware log count */
+    unsigned long cmd_cnt;              /**< Hci command count */
+    unsigned long acl_cnt;              /**< Hci acldata count */
+    unsigned long fw_interrupt_cnt;     /**< Firmware interrupt count */
+    unsigned long work_cnt;             /**< Data work count */
+    unsigned long event_cnt;            /**< Get event count */
+    spinlock_t diag_queue_lock;
+    struct sk_buff_head diag_queue;     /**< Diagnostic queue */
+} amlbt_res_diag_t;
+
 typedef struct
 {
     struct cdev dev_cdev;
@@ -43,22 +141,27 @@ typedef struct
     unsigned int project;
     unsigned int manf_cnt;
     unsigned int loop_cnt;
-
+    unsigned int comm_flag;
+    unsigned int event_cnt;
     //rx fifo
     gdsl_fifo_t *fw_type_fifo;
     gdsl_fifo_t *fw_evt_fifo;
     gdsl_fifo_t *fw_data_fifo;
 
     //temp store skb for consistent header & payload process
-    spinlock_t dr_type_skb_queue_lock;
-    spinlock_t dr_evt_skb_queue_lock;
-    spinlock_t dr_data_skb_queue_lock;
-    struct sk_buff_head dr_type_skb_queue;
-    struct sk_buff_head dr_evt_skb_queue;
-    struct sk_buff_head dr_data_skb_queue;
+    spinlock_t rx_queue_lock;
+    struct sk_buff_head bt_rx_queue;   /**< Bluetooth RX queue */
+    struct sk_buff *current_skb;       /**< Current SKB being processed */
+    struct sk_buff *hw_error_skb;      /**< Hardware error SKB */
+    unsigned char flush_skb;           /**< Flush SKB flag */
+
     //tx dr skb
     spinlock_t dr_tx_skb_queue_lock;
     struct sk_buff_head dr_tx_skb_queue;
+
+    //fwlog dr skb
+    spinlock_t fwlog_queue_lock;
+    struct sk_buff_head fwlog_rx_queue;
 
     //tx fifo
     gdsl_fifo_t *tx_cmd_fifo;
@@ -81,8 +184,8 @@ typedef struct
     struct mutex bt_credit_mutex;
     struct mutex bt_debug_mutex;
     //ioctl
-    unsigned long recovery_value;
-    unsigned long shutdown_value;
+    unsigned int recovery_value;
+    unsigned int shutdown_value;
     //input dev
     unsigned int input_key;
     struct input_dev *amlbt_input_dev;
@@ -100,6 +203,7 @@ typedef struct
     struct work_struct rx_work;
     //rpa list
     rpa_list_t rpa_list[8];
+    amlbt_res_diag_t diag_res;          /**< Diagnostic resources */
 } w2_usb_bt_new_t;
 
 int amlbt_w2u_new_init(void);

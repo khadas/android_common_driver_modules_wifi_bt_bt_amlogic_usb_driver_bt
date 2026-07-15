@@ -291,6 +291,8 @@ enum usb_udev_state {
 #define HCI_EVENT_PKT                     0x04
 #define HCI_ISO_PKT                       0x05
 #define HCI_15P4_PKT                      0x10
+#define HCI_FWLOG_PKT                     0x62    /**< Firmware log packet */
+#define HCI_ADVIND_PKT                    0x3e    /**< Advertising indication packet */
 
 #define HCI_NO_TYPE                       0xfe
 #define HCI_VENDOR_PKT                    0xff
@@ -346,6 +348,11 @@ typedef void (*wrs_sdio_inf)(unsigned char* buf, unsigned char* addr, unsigned i
 #define IOCTL_GET_BT_BUF            _IOR(BTUSB_IOC_MAGIC, 5, int)
 #define IOCTL_GET_BT_VERSION        _IOR(BTUSB_IOC_MAGIC, 6, int)
 #define IOCTL_SET_BT_SHUTDOWN       _IOW(BTUSB_IOC_MAGIC, 7, int)
+
+#define IOCTL_GET_DIAG_COUNT        _IOR(BTUSB_IOC_MAGIC, 21, int)                /**< Get diagnostic count */
+#define IOCTL_GET_DIAG_BUFF         _IOR(BTUSB_IOC_MAGIC, 22, struct amlbt_diag_buf)  /**< Get diagnostic buffer */
+#define IOCTL_GET_DIAG_REMAIN_COUNT _IOR(BTUSB_IOC_MAGIC, 23, int)                /**< Get remaining diagnostic count */
+#define IOCTL_GET_DIAG_REMAIN_BUFF  _IOR(BTUSB_IOC_MAGIC, 24, struct amlbt_diag_remain_buf) /**< Get remaining diagnostic buffer */
 
 #define FAMILY_TYPE_IS_W1(x)        ((AMLBT_PD_ID_FAMILY & x) == AMLBT_FAMILY_W1)
 #define FAMILY_TYPE_IS_W1U(x)       ((AMLBT_PD_ID_FAMILY & x) == AMLBT_FAMILY_W1U)

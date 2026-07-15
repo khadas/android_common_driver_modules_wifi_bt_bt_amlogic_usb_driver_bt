@@ -370,6 +370,8 @@ static int amlbt_sdio_res_init(w2_sdio_bt_t *p_sdio)
     p_sdio->driver_log = 3;
     p_sdio->factory = 0;
     p_sdio->system = 1;
+    p_sdio->comm_flag = 0;
+
     p_sdio->irq_handle = 0;
     p_sdio->shutdown_value = 0;
     p_sdio->notify_trig = 0;
@@ -1076,6 +1078,10 @@ static int amlbt_load_conf(w2_sdio_bt_t *p_bt)
         } else if (parse_int_value(line_start, "BtIsolation", &p_bt->isolation)) {
           BTI("Parsed isolatvalue: %d\n", p_bt->isolation);
         }
+        else if (parse_int_value(line_start, "BTCOMM_Flag", &p_bt->comm_flag))
+        {
+            BTI("Parsed BTCOMM_Flag: %d\n", p_bt->comm_flag);
+        }
 
         // Move to the next line
         pos = (line_end - data) + 1;
@@ -1328,6 +1334,11 @@ static int amlbt_load_firmware(w2_sdio_bt_t *p_bt)
     reg |= (((p_bt->edr_digit_gain & 0xff) << 8) | (p_bt->br_digit_gain & 0xff));
     amlbt_sdio_write_word(RG_AON_A53, reg);
 
+    reg = amlbt_sdio_read_word(RG_AON_A55);
+    reg &= 0xffbfffff;
+    reg |= (p_bt->comm_flag << 22);
+    amlbt_sdio_write_word(RG_AON_A55, reg);
+
     reg = amlbt_sdio_read_word(RG_AON_A59);
     reg &= 0xfffffffc;
     reg |= (p_bt->fw_log & 0x3);
@@ -1576,7 +1587,7 @@ static long amlbt_ioctl(struct file* filp, unsigned int cmd, unsigned long arg)
     {
         case IOCTL_SET_BT_SHUTDOWN:
         {
-            if (copy_from_user(&sdio_bt.shutdown_value, (unsigned char __user *)arg, sizeof(unsigned long)) != 0)
+            if (copy_from_user(&sdio_bt.shutdown_value, (unsigned int __user *)arg, sizeof(unsigned int)) != 0)
             {
                 BTE("IOCTL_SET_BT_SHUTDOWN copy error\n");
                 return -EFAULT;

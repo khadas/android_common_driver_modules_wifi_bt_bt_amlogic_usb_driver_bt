@@ -9,9 +9,9 @@
 #ifndef __AML_BT_H__
 #define __AML_BT_H__
 
-#define AML_W2S_VERSION     "W2 SDIO BT Driver: 2026-04-07-1947-release3.7.1"
-#define AML_W2U_VERSION     "W2 USB BT Driver: 2026-04-07-1947-release3.7.1"
-#define AML_W2P_VERSION     "W2 PCIE BT Driver: 2026-04-07-1947-release3.7.1"
+#define AML_W2S_VERSION     "W2 SDIO BT Driver: 2026-07-09-1513-release3.7.2"
+#define AML_W2U_VERSION     "W2 USB BT Driver: 2026-07-09-1513-release3.7.2"
+#define AML_W2P_VERSION     "W2 PCIE BT Driver: 2026-07-09-1513-release3.7.2"
 
 #endif
 

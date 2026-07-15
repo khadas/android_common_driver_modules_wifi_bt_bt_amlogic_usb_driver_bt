@@ -626,6 +626,10 @@ static int amlbt_load_conf(w2_pcie_bt_t *p_bt)
         } else if (parse_int_value(line_start, "BtIsolation", &p_bt->isolation)) {
             BTI("Parsed isolatvalue: %d\n", p_bt->isolation);
         }
+        else if (parse_int_value(line_start, "BTCOMM_Flag", &p_bt->comm_flag))
+        {
+            BTI("Parsed BTCOMM_Flag: %d\n", p_bt->comm_flag);
+        }
         /* else {
             BTI("unknown key in configuration file: %s\n", line_start);
         }*/
@@ -734,6 +738,7 @@ static int amlbt_pcie_res_init(w2_pcie_bt_t *p_pcie)
 {
     BTI("%s \n", __func__);
 
+    p_pcie->comm_flag = 0;
     p_pcie->irq_handle = 0;
     p_pcie->shutdown_value = 0;
     p_pcie->notify_trig = 0;
@@ -1215,6 +1220,13 @@ static int amlbt_load_firmware(w2_pcie_bt_t *p_bt)
     aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, RG_AON_A53);
     BTP("RG_AON_A53 %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A53));
 
+    reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A55);
+    BTP("RG_AON_A55 %#x", reg);
+    reg &= 0xffbfffff;
+    reg |= (p_bt->comm_flag << 22);
+    aml_pci_write_for_bt_safe(reg, AML_ADDR_AON, RG_AON_A55);
+    BTP("RG_AON_A55 %#x", aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A55));
+
     reg = aml_pci_read_for_bt_safe(AML_ADDR_AON, RG_AON_A59);
     BTP("RG_AON_A59 %#x", reg);
     reg &= 0xfffffffc;
@@ -1288,7 +1300,7 @@ static long amlbt_ioctl(struct file* filp, unsigned int cmd, unsigned long arg)
     {
         case IOCTL_SET_BT_SHUTDOWN:
         {
-            if (copy_from_user(&pcie_bt.shutdown_value, (unsigned char __user *)arg, sizeof(unsigned long)) != 0)
+            if (copy_from_user(&pcie_bt.shutdown_value, (unsigned int __user *)arg, sizeof(unsigned int)) != 0)
             {
                 BTE("IOCTL_SET_BT_SHUTDOWN copy error\n");
                 return -EFAULT;

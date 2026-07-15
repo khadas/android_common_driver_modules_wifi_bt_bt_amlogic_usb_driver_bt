@@ -39,8 +39,9 @@ typedef struct
     unsigned int factory;
     unsigned int system;
     unsigned int isolation;
+    unsigned int comm_flag;
     unsigned char firmware_start;
-    unsigned long shutdown_value;
+    unsigned int shutdown_value;
     unsigned int notify_trig;
     struct completion notify_comp;
 } w2_pcie_bt_t;

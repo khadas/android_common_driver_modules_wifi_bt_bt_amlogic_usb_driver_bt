@@ -181,10 +181,10 @@ int amlbt_debug_filter_event(unsigned char *evt_buf)
     {
         return 1;
     }
-    if (evt_buf[1] == 0x13 && evt_buf[3] == 0x1)   //number of complete
+    /*if (evt_buf[1] == 0x13 && evt_buf[3] == 0x1)   //number of complete
     {
         return 1;
-    }
+    }*/
     if (evt_buf[1] == 0x05 && evt_buf[3] == 0x00) //disconnect complete
     {
         return 1;
